@@ -1,0 +1,19 @@
+{
+  "name": "viper-royale-bot",
+  "version": "4.0.0",
+  "private": true,
+  "description": "Tampermonkey auto-player for Viper Royale (WebSocket EntityList + steering)",
+  "scripts": {
+    "build": "node scripts/build-iife.js",
+    "test": "node scripts/build-iife.js && node test/hijack.js && node test/v34.js && node test/planner.js && node test/wire.js && node test/tracks.js",
+    "live": "node scripts/build-iife.js && node scripts/live-demo.js",
+    "sim": "node scripts/build-iife.js && node scripts/latency-sim.js",
+    "tracks": "node scripts/tracks.js"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
