@@ -7,6 +7,7 @@ const path = require('path');
 const { chromium } = require('playwright-core');
 const wire = require('./lib/legacy-wire');
 const { openCapture, socketLabel } = require('./lib/capture');
+const account = require('./lib/account');
 
 const OUT = path.join(__dirname, '..', 'live-out');
 fs.mkdirSync(OUT, { recursive: true });
@@ -22,6 +23,22 @@ const VIDEO_DIR = process.env.VIDEO ? path.join(OUT, 'video') : null;
 const VIDEO_FPS = +(process.env.VIDEO_FPS || 12);
 const TARGET_URL = 'https://1win.com/casino/play/v_viperroyale:viperroyale';
 const DURATION_MS = +(process.argv[2] || 240000);
+// BOT_CFG='{"collectEnabled":false}': bot config overrides, re-applied every second
+// (a reloaded game frame starts from the build's defaults).
+const BOT_CFG = process.env.BOT_CFG ? JSON.parse(process.env.BOT_CFG) : null;
+// Long runs: a progress line every PROGRESS_S seconds, a screenshot every SHOT_S.
+const PROGRESS_S = +(process.env.PROGRESS_S || 60);
+const SHOT_S = +(process.env.SHOT_S || 60);
+// Seconds without a live snake after which the demo is entered again (a new life
+// normally follows a death within ~2 s).
+const STUCK_S = +(process.env.STUCK_S || 45);
+// LOGIN=1 plays the demo logged in to the 1win account, with the session that
+// scripts/login.js saved (live-out/auth-state.json). The game frame must still be
+// a demo session (?demo=true): any other frame ends the run before the bot acts.
+const LOGIN = process.env.LOGIN === '1';
+const AUTH_STATE = path.join(OUT, 'auth-state.json');
+if (LOGIN && !fs.existsSync(AUTH_STATE)) { console.error(`LOGIN=1: no saved session at ${AUTH_STATE}; run npm run login first`); process.exit(2); }
+const isDemoUrl = (u) => { try { return new URL(u).searchParams.get('demo') === 'true'; } catch { return false; } };
 const INIT = `if (/(^|\\.)viperroyale\\.com$/.test(location.hostname)) {\n${BOT}\n}`;
 const TWO_PI = Math.PI * 2;
 const norm = (a) => { while (a > Math.PI) a -= TWO_PI; while (a < -Math.PI) a += TWO_PI; return a; };
@@ -66,8 +83,22 @@ function noteGap(kind, t) {
   lastAt[kind].set(conn, t);
 }
 
+// Collect flow on the wire: every cashout_* JSON both ways. Other snakes'
+// cashout_success/started/... are counted, ours are listed with their fields.
+const collectWire = [];  // {t, conn, dir, type, ours, success, reason, amount}
+function noteCollect(j, dir) {
+  if (!j || typeof j.type !== 'string' || !j.type.startsWith('cashout')) return;
+  const sid = j.snake_id ?? j.snakeId;
+  collectWire.push({ t: Date.now(), conn, dir, type: j.type, ours: sid == null || sid === localId,
+    success: j.success, reason: j.reason, amount: j.amount });
+}
+
 function onSent(payload) {
-  if (typeof payload === 'string') return;
+  if (typeof payload === 'string') {
+    let j; try { j = JSON.parse(payload); } catch { return; }
+    noteCollect(j, 's');
+    return;
+  }
   const inp = payload[0] === wire.OP.INPUT ? wire.decodeInput(payload) : null;
   if (!inp) return;
   noteGap('sent', Date.now());
@@ -81,11 +112,44 @@ function onRecv(payload) {
     if (j.type === 'client_message' && j.data) j = j.data;
     if (j.type === 'welcome') { localId = j.id; lives.push({ conn, localId, t }); events.push({ t, ev: 'WELCOME', localId, mapHalf: j.cfg && j.cfg.world_half_size }); }
     else if (j.type === 'border_state' && !events.some((e) => e.ev === 'BORDER_SAMPLE')) events.push({ t, ev: 'BORDER_SAMPLE', msg: j });
+    else if (j.type === 'cashout_rule') events.push({ t, ev: 'CASHOUT_RULE', rule: j });
+    else noteCollect(j, 'r');
     return;
   }
   noteGap('recv', t);
   if (payload[0] === wire.OP.TAILS) onTails(payload, t);
   else if (payload[0] === wire.OP.KILL) onKill(payload, t);
+}
+
+// Max / min without spreading: a run of many hours has tens of thousands of samples.
+const maxOf = (arr) => arr.reduce((m, v) => (v > m ? v : m), -Infinity);
+const minOf = (arr) => arr.reduce((m, v) => (v < m ? v : m), Infinity);
+
+// Per life (our snake id; a resumed reconnect keeps it) from the 1 s samples:
+// alive time, peak food and body length, and the spawn length.
+// The client's path length is noisy at both ends of a life (live: 75–243 u at
+// food 10 in the first 7 s, 891 u in the last sample before a death at food 13).
+// So spawnLen is the median while food ≤ 12 from 3 s on, and peakLen skips the
+// last sample of a life that ended.
+function lifeTable(samples) {
+  const lives = new Map();
+  for (const s of samples) {
+    if (!s.localId || s.dead || s.err) continue;
+    let l = lives.get(s.localId);
+    if (!l) { l = { id: s.localId, from: s.t, to: s.t, peakFood: 0, lens: [], spawnLens: [] }; lives.set(s.localId, l); }
+    l.to = s.t;
+    l.peakFood = Math.max(l.peakFood, s.myFood || 0);
+    if (s.myLen > 0) l.lens.push(s.myLen);
+    if (s.myLen > 0 && s.myFood <= 12 && s.lifeSec >= 3) l.spawnLens.push(s.myLen);
+  }
+  const lastT = samples.length ? samples[samples.length - 1].t : 0;
+  return [...lives.values()].map((l) => {
+    const running = l.to >= lastT - 1500;
+    const lens = running ? l.lens : l.lens.slice(0, -1);
+    const sl = l.spawnLens.slice().sort((a, b) => a - b);
+    return { id: l.id, from: l.from, to: l.to, running, aliveSec: (l.to - l.from) / 1000, peakFood: l.peakFood,
+      peakLen: lens.length ? maxOf(lens) : 0, spawnLen: sl.length ? sl[sl.length >> 1] : null };
+  });
 }
 
 // ---------------- in-page: record the client's pre-patch direction --------
@@ -140,9 +204,12 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
 });
 
 (async () => {
+  // HOST_RULES='MAP 1win.com <ip>' bypasses a local resolver that returns no address for the 1win host.
+  const hostRules = process.env.HOST_RULES ? [`--host-resolver-rules=${process.env.HOST_RULES}`] : [];
   const browser = await chromium.launch({ channel: 'chrome', headless: true,
-    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required'] });
+    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required', ...hostRules] });
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 }, locale: 'en-US',
+    ...(LOGIN ? { storageState: AUTH_STATE } : {}),
     ...(VIDEO_DIR ? { recordVideo: { dir: VIDEO_DIR, size: { width: 1600, height: 900 }, fps: VIDEO_FPS } } : {}) });
   await ctx.addInitScript({ content: INIT });
   const page = await ctx.newPage();
@@ -162,38 +229,65 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
     });
   });
 
-  await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.getByText(/You can play in demo mode|Game balance currency/i).first().waitFor({ state: 'visible', timeout: 60000 });
-  await page.waitForTimeout(1500);
-  const btn = await page.evaluate(() => {
-    const b = [...document.querySelectorAll('button,[role=button],a')]
-      .filter((e) => (e.innerText || '').trim().replace(/\s+/g, ' ') === 'Demo mode')
-      .map((e) => e.getBoundingClientRect()).filter((r) => r.width > 0).sort((a, b) => b.y - a.y)[0];
-    return b ? { x: b.x + b.width / 2, y: b.y + b.height / 2 } : null;
-  });
-  if (!btn) throw new Error('demo button not found');
-  await page.mouse.click(btn.x, btn.y);
-
-  let vr = null;
-  for (let i = 0; i < 90 && !vr; i++) {
-    await page.waitForTimeout(1000);
-    for (const f of page.frames()) {
-      if (isVr(f.url()) && await f.evaluate(INSTRUMENT).catch(() => false)) { vr = f; break; }
+  // Leaving the game page (recovery reload) may ask before unloading.
+  page.on('dialog', (d) => (d.type() === 'beforeunload' ? d.accept() : d.dismiss()).catch(() => {}));
+  let loggedIn = null;
+  async function enterDemo() {
+    await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    if (LOGIN) {
+      loggedIn = await account.isLoggedIn(page);
+      if (!loggedIn) throw new Error('LOGIN=1 but the saved session is logged out (expired?): run npm run login');
     }
+    await page.getByText(/You can play in demo mode|Game balance currency/i).first().waitFor({ state: 'visible', timeout: 60000 });
+    await page.waitForTimeout(1500);
+    const btn = await page.evaluate(() => {
+      const b = [...document.querySelectorAll('button,[role=button],a')]
+        .filter((e) => (e.innerText || '').trim().replace(/\s+/g, ' ') === 'Demo mode')
+        .map((e) => e.getBoundingClientRect()).filter((r) => r.width > 0).sort((a, b) => b.y - a.y)[0];
+      return b ? { x: b.x + b.width / 2, y: b.y + b.height / 2 } : null;
+    });
+    if (!btn) throw new Error('demo button not found');
+    await page.mouse.click(btn.x, btn.y);
+    for (let i = 0; i < 90; i++) {
+      await page.waitForTimeout(1000);
+      for (const f of page.frames()) {
+        if (!isVr(f.url())) continue;
+        if (!isDemoUrl(f.url())) {
+          await page.goto('about:blank').catch(() => {});
+          throw new Error('the game frame is not a demo session (no ?demo=true): left it before the bot acted');
+        }
+        if (await f.evaluate(INSTRUMENT).catch(() => false)) return f;
+      }
+    }
+    throw new Error('game frame with bot never appeared');
   }
-  if (!vr) throw new Error('game frame with bot never appeared');
+  let vr = await enterDemo();
 
   const t0 = Date.now();
   const samples = [];
   const pageRows = [];
   const promptsDismissedS = [];
-  let shotN = 0;
+  let shotN = 0, nextProgress = PROGRESS_S * 1000;
+  let lastAliveAt = t0;
+  const recoveries = [];   // {atS, ok, error, pageText, gameText}
+  const savedTraces = [];  // death traces of game frames left by a recovery
+  // live-out/STOP ends a run early with the full report (long runs).
+  const STOP_FILE = path.join(OUT, 'STOP');
+  try { fs.unlinkSync(STOP_FILE); } catch (_) {}
   while (Date.now() - t0 < DURATION_MS) {
     await page.waitForTimeout(1000);
+    if (fs.existsSync(STOP_FILE)) { console.log(`[progress] stopped by ${STOP_FILE} at ${((Date.now() - t0) / 60000).toFixed(1)} min`); try { fs.unlinkSync(STOP_FILE); } catch (_) {} break; }
     if (VIDEO_DIR && await dismissDemoPrompt(page)) promptsDismissedS.push(+((Date.now() - t0) / 1000).toFixed(1));
     if (vr.isDetached()) vr = page.frames().find((f) => isVr(f.url())) || vr;
+    if (!isDemoUrl(vr.url())) {
+      console.log('[stop] the game frame is not a demo session: left it and ended the run');
+      events.push({ t: Date.now(), ev: 'NOT_DEMO', url: vr.url().replace(/token=[^&]+/g, 'token=…') });
+      await page.goto('about:blank').catch(() => {});
+      break;
+    }
     await vr.evaluate(INSTRUMENT).catch(() => {});
-    const snap = await vr.evaluate(() => {
+    const snap = await vr.evaluate((over) => {
+      if (over) Object.assign(window.__vrBot.cfg, over);
       const s = window.__vrBot.status();
       const rows = window.__vrLT ? window.__vrLT.rows.splice(0) : [];
       const m = window.wsManager;
@@ -206,18 +300,50 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
           safeT: s.safeT, risk: s.risk, planMs: s.planMs, rttMs: s.rttMs, gate: s.gate, staleSec: s.staleSec,
           heldFrames: s.heldFrames, passedFrames: s.passedFrames,
           enabled: s.enabled, hooksAlive: !!(m && m.onFoodsAdd && m.onFoodsAdd.__vrChain && m.onUpdate && m.onUpdate.__vrChain),
-          dead: /YOU DIED/i.test(txt), deaths: window.__vrBot.deathSummary().total },
+          dead: /YOU DIED/i.test(txt), deaths: window.__vrBot.deathSummary().total,
+          collect: s.collect ? s.collect.phase : null, collectLeft: s.collect ? s.collect.leftSec : null,
+          myLen: s.myLen, lifeSec: s.lifeSec, peakFood: s.peakFood },
         rows,
       };
-    }).catch((e) => ({ err: e.message }));
+    }, BOT_CFG).catch((e) => ({ err: e.message }));
     if (snap.rows) pageRows.push(...snap.rows);
     samples.push({ t: Date.now(), ...(snap.s || {}), err: snap.err });
     if (snap.s) {
       const s = snap.s;
-      cap.event(Date.now(), 'BOT', { c: conn, localId: s.localId, mode: s.mode, goal: s.goal, rttMs: s.rttMs, food: s.myFood, lbRank: s.lbRank, safeT: s.safeT, gate: s.gate, held: s.heldFrames, passed: s.passedFrames });
+      cap.event(Date.now(), 'BOT', { c: conn, localId: s.localId, mode: s.mode, goal: s.goal, rttMs: s.rttMs, food: s.myFood, lbRank: s.lbRank, safeT: s.safeT, gate: s.gate, held: s.heldFrames, passed: s.passedFrames, collect: s.collect });
     }
     cap.flush();
-    if (Date.now() - t0 > shotN * 60000) { await page.screenshot({ path: path.join(OUT, `live-${shotN}.png`) }).catch(() => {}); shotN++; }
+    if (Date.now() - t0 > shotN * SHOT_S * 1000) { await page.screenshot({ path: path.join(OUT, `live-${shotN}.png`) }).catch(() => {}); shotN++; }
+    if (Date.now() - t0 >= nextProgress) {
+      nextProgress += PROGRESS_S * 1000;
+      const s = snap.s || {};
+      const lv = lifeTable(samples);
+      const longest = lv.reduce((m, l) => Math.max(m, l.aliveSec), 0);
+      console.log(`[progress] ${((Date.now() - t0) / 60000).toFixed(1)} min  life ${s.lifeSec ?? '-'} s  food ${s.myFood ?? '-'} (peak ${s.peakFood ?? '-'})  len ${s.myLen ?? '-'} u`
+        + `  rank ${s.lbRank ?? '-'}  kills ${s.kills ?? '-'}  deaths ${s.deaths ?? '-'}  lives ${lv.length}  longest ${(longest / 60).toFixed(1)} min  rtt ${s.rttMs ?? '-'}${snap.err ? '  ERR ' + snap.err : ''}`);
+    }
+    // A death that no new life follows (survival run 3, 2026-12-18: the socket
+    // closed, the game showed a panel with "Back to Casino", no new socket for
+    // 7 min; a life normally follows within ~2 s) is ended by entering the demo again.
+    if (snap.s && snap.s.localId && !snap.s.dead) lastAliveAt = Date.now();
+    else if (Date.now() - lastAliveAt > STUCK_S * 1000) {
+      const atS = +((Date.now() - t0) / 1000).toFixed(1);
+      const textOf = (f) => f.evaluate(() => (document.body.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 600)).catch((e) => 'ERR ' + e.message);
+      const pageText = await textOf(page), gameText = await textOf(vr);
+      savedTraces.push(...await vr.evaluate(() => (window.__vrBot.deathTraces ? window.__vrBot.deathTraces() : [])).catch(() => []));
+      await page.screenshot({ path: path.join(OUT, `live-stuck-${recoveries.length}.png`) }).catch(() => {});
+      let error = null;
+      try {
+        await page.evaluate(() => { for (const f of document.querySelectorAll('iframe')) f.remove(); }).catch(() => {});
+        vr = await enterDemo();
+      } catch (e) { error = e.message; }
+      recoveries.push({ atS, ok: !error, error, pageText, gameText });
+      events.push({ t: Date.now(), ev: error ? 'RELOAD_FAILED' : 'RELOAD' });
+      cap.event(Date.now(), 'RELOAD', { ok: !error, error });
+      console.log(`[recover] ${(atS / 60).toFixed(1)} min: no live snake for ${STUCK_S} s, demo entered again: ${error ? 'FAILED ' + error : 'ok'}`
+        + `\n  page: ${pageText.slice(0, 300)}\n  game: ${gameText.slice(0, 300)}`);
+      lastAliveAt = Date.now();
+    }
   }
   runOver = true;
   const final = await vr.evaluate(() => ({
@@ -227,8 +353,11 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
     traces: window.__vrBot.deathTraces ? window.__vrBot.deathTraces() : [],
   })).catch((e) => ({ err: e.message }));
   const tFinal = Date.now();
-  fs.writeFileSync(path.join(OUT, 'death-traces.json'), JSON.stringify(final.traces || [], null, 1));
+  const traceAt = new Set();
+  const traces = [...savedTraces, ...(final.traces || [])].filter((d) => !traceAt.has(d.at) && traceAt.add(d.at));
+  fs.writeFileSync(path.join(OUT, 'death-traces.json'), JSON.stringify(traces, null, 1));
   await page.screenshot({ path: path.join(OUT, 'live-final.png') }).catch(() => {});
+  if (LOGIN && loggedIn) await ctx.storageState({ path: AUTH_STATE }).catch(() => {}); // keep the refreshed session
   const recording = page.video();
   let videoFile = null, videoCloseS = null;
   if (recording) {
@@ -261,7 +390,16 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
     if (Math.abs(norm(w.dir - p.desired)) < 0.01) eqDesired++;
     if (p.preMag >= 0.05 && Math.abs(norm(w.dir - p.pre)) > 0.1) diffPre++;
   }
-  const inputAt = (c, t) => { let best = null; for (const w of wireIn) { if (w.conn !== c) continue; if (w.t <= t) best = w; else break; } return best; };
+  // Latest input of connection c sent at or before t (binary search: long runs have 10^5+ frames).
+  const inputsByConn = new Map();
+  for (const w of wireIn) { if (!inputsByConn.has(w.conn)) inputsByConn.set(w.conn, []); inputsByConn.get(w.conn).push(w); }
+  const inputAt = (c, t) => {
+    const arr = inputsByConn.get(c);
+    if (!arr || !arr.length || arr[0].t > t) return null;
+    let lo = 0, hi = arr.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (arr[mid].t <= t) lo = mid; else hi = mid - 1; }
+    return arr[lo];
+  };
   const lagTable = [];
   for (let Lg = 0; Lg <= 1500; Lg += 100) {
     let n = 0, e = 0, nP = 0, eP = 0;
@@ -295,6 +433,15 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
       requeueGaps.push(nextLife ? +((nextLife.t - tDead) / 1000).toFixed(1) : null);
     }
   }
+  // Input frames per second and the median gap between them, per connection with ≥ 20 frames.
+  const inputRate = conns.map((c) => {
+    const ts = wireIn.filter((w) => w.conn === c).map((w) => w.t);
+    if (ts.length < 20) return null;
+    const g = ts.slice(1).map((t, i) => t - ts[i]).sort((a, b) => a - b);
+    return { conn: c, perSec: +(ts.length / ((ts[ts.length - 1] - ts[0]) / 1000)).toFixed(1), medianGapMs: g[g.length >> 1], p95GapMs: g[Math.floor(g.length * 0.95)] };
+  }).filter(Boolean);
+  const collectPhases = {};
+  for (const s of alive) if (s.collect && s.collect !== 'none') collectPhases[s.collect] = (collectPhases[s.collect] || 0) + 1;
   const modeCounts = {}; const inputModeCounts = {};
   for (const s of alive) { modeCounts[s.mode] = (modeCounts[s.mode] || 0) + 1; inputModeCounts[s.inputMode] = (inputModeCounts[s.inputMode] || 0) + 1; }
 
@@ -313,8 +460,8 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
   const play = {
     finishedLives: runDeaths.map((d) => ({ lifeSec: d.lifeSec, peakFood: d.peakFood, kills: d.kills, lbRankAtDeath: d.lbRank, reason: d.reason, mode: d.mode, goal: d.goal, safeT: d.safeT, edgeGap: d.edgeGap })),
     currentLife: cur,
-    maxFoodSeen: alive.length ? Math.max(...alive.map((s) => s.myFood || 0)) : 0,
-    bestLbRank: lbRanks.length ? Math.min(...lbRanks) : null,
+    maxFoodSeen: alive.length ? maxOf(alive.map((s) => s.myFood || 0)) : 0,
+    bestLbRank: lbRanks.length ? minOf(lbRanks) : null,
     lbRankSamples: lbHist,
     pctAliveSamplesAtRank1: alive.length ? +(100 * alive.filter((s) => s.lbRank === 1).length / alive.length).toFixed(1) : null,
     killsOnWire: ourKills.map((k) => ({ victim: k.victimName, at: [k.x, k.y], tS: +((k.t - t0) / 1000).toFixed(1) })),
@@ -323,7 +470,7 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
     lobbyKillsOnWire: kills.length,
     boostFrameFrac: wireIn.length ? +(wireIn.filter((w) => w.boost).length / wireIn.length).toFixed(3) : null,
     goalCounts: alive.reduce((m, s) => { m[s.goal] = (m[s.goal] || 0) + 1; return m; }, {}),
-    planMsAvgMax: planMs.length ? [+(planMs.reduce((a, b) => a + b, 0) / planMs.length).toFixed(2), Math.max(...planMs)] : null,
+    planMsAvgMax: planMs.length ? [+(planMs.reduce((a, b) => a + b, 0) / planMs.length).toFixed(2), maxOf(planMs)] : null,
     rttMsAvg: rtts.length ? Math.round(rtts.reduce((a, b) => a + b, 0) / rtts.length) : null,
     gatePausedSamples: samples.filter((s) => s.gate).length,
     spawnHeldFrames: final.alive ? final.alive.heldFrames : null,
@@ -331,11 +478,21 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
     stalls: {
       recv: gaps.recv.map((g) => ({ tS: +((g.t - t0) / 1000).toFixed(1), conn: g.conn, gapMs: g.gapMs })),
       sent: gaps.sent.map((g) => ({ tS: +((g.t - t0) / 1000).toFixed(1), conn: g.conn, gapMs: g.gapMs })),
-      maxStaleSecAlive: alive.length ? Math.max(...alive.map((s) => s.staleSec || 0)) : null,
+      maxStaleSecAlive: alive.length ? maxOf(alive.map((s) => s.staleSec || 0)) : null,
     },
   };
+  // Growth: food against the spawn's 10 (server-authoritative), length against spawnLen.
+  const lifeRows = lifeTable(samples).map((l) => ({
+    startS: +((l.from - t0) / 1000).toFixed(0), aliveMin: +(l.aliveSec / 60).toFixed(2),
+    peakFood: l.peakFood, foodGrowth: +(l.peakFood / 10).toFixed(1),
+    peakLen: l.peakLen, spawnLen: l.spawnLen, lenGrowth: l.spawnLen ? +(l.peakLen / l.spawnLen).toFixed(1) : null,
+    runningAtEnd: l.running,
+  }));
   const report = {
     durationS: DURATION_MS / 1000,
+    botCfgOverride: BOT_CFG,
+    login: LOGIN ? { loggedIn } : null,
+    lifeTable: lifeRows,
     connections: conn + 1, lives: lives.length,
     capture: { file: path.relative(path.join(__dirname, '..'), cap.file), records: cap.records,
       bytes: fs.statSync(cap.file).size, inexactFrames: decodeErrors },
@@ -343,7 +500,15 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
       bytes: fs.statSync(videoFile).size, offsetS: +((t0 - videoT0) / 1000).toFixed(1),
       closeWaitS: videoCloseS, demoPromptsDismissedS: promptsDismissedS } : null,
     deaths: { observedTransitions: deadTransitions, logged: final.deathSummary && final.deathSummary.total, requeueGapsS: requeueGaps },
-    wire: { inputFrames: wireIn.length, perConnection: seqByConn, boostFrames: wireIn.filter((w) => w.boost).length },
+    recoveries,
+    wire: { inputFrames: wireIn.length, perConnection: seqByConn, boostFrames: wireIn.filter((w) => w.boost).length, inputRate },
+    collect: {
+      rule: (events.find((e) => e.ev === 'CASHOUT_RULE') || {}).rule || null,
+      ours: collectWire.filter((c) => c.ours).map((c) => ({ ...c, t: undefined, tS: +((c.t - t0) / 1000).toFixed(1) })),
+      othersByType: collectWire.filter((c) => !c.ours).reduce((m, c) => { m[c.type] = (m[c.type] || 0) + 1; return m; }, {}),
+      aliveSamplesByPhase: collectPhases,
+      bot: final.alive ? final.alive.collect : null,
+    },
     rewrite: { joinedFrames: joined, wireEqualsBotDesired: eqDesired, wireDiffersFromClientPre: diffPre, botInjectedFrames: injected },
     serverTracking: { serverSamples: server.length, best,
       lagTable: lagTable.filter((r) => r.lagMs % 300 === 0 || (best && r.lagMs === best.lagMs)),
@@ -352,20 +517,20 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
     world: {
       mapHalfFromWelcome: (events.find((e) => e.ev === 'WELCOME') || {}).mapHalf,
       botWorldHalf: [...new Set(alive.map((s) => s.worldHalf))],
-      arenaHalfRange: alive.length ? [Math.min(...alive.map((s) => s.arenaHalf)), Math.max(...alive.map((s) => s.arenaHalf))] : null,
+      arenaHalfRange: alive.length ? [minOf(alive.map((s) => s.arenaHalf)), maxOf(alive.map((s) => s.arenaHalf))] : null,
       borderSeenAlive: alive.filter((s) => s.border).length + '/' + alive.length,
       borderSample: (events.find((e) => e.ev === 'BORDER_SAMPLE') || {}).msg,
-      maxEdgeDist: alive.length ? Math.max(...alive.map((s) => +s.edgeDist || 0)) : null,
+      maxEdgeDist: alive.length ? maxOf(alive.map((s) => +s.edgeDist || 0)) : null,
     },
     entities: {
       samplesWithGhosts: alive.filter((s) => s.gameSnakes != null && s.snakes > s.gameSnakes).length + '/' + alive.length,
       hooksAliveSamples: alive.filter((s) => s.hooksAlive).length + '/' + alive.length,
-      foodsRange: alive.length ? [Math.min(...alive.map((s) => s.foods)), Math.max(...alive.map((s) => s.foods))] : null,
+      foodsRange: alive.length ? [minOf(alive.map((s) => s.foods)), maxOf(alive.map((s) => s.foods))] : null,
     },
     botStatus: { modeCounts, inputModeCounts },
     play,
     final: { deathSummary: final.deathSummary, sessionStats: final.sessionStats, err: final.err },
-    events: events.map((e) => ({ ...e, t: e.t - t0 })).filter((e) => e.ev !== 'BORDER_SAMPLE'),
+    events: events.map((e) => ({ ...e, t: e.t - t0 })).filter((e) => e.ev !== 'BORDER_SAMPLE' && e.ev !== 'CASHOUT_RULE'),
   };
   fs.writeFileSync(path.join(OUT, 'live-report.json'), JSON.stringify(report, null, 2));
   fs.writeFileSync(path.join(OUT, 'live-samples.json'), JSON.stringify(samples, null, 2));

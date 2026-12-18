@@ -74,8 +74,13 @@ const S = (me, P, extra = {}) => ({
   ok('W1 own cruise/boost limits at food 10 (r 13.137)', near(X.maxTurnRate(13.137, false, true), law(13.137)) && near(X.maxTurnRate(13.137, true, true), law(13.137) * 0.8502),
     [X.maxTurnRate(13.137, false, true), X.maxTurnRate(13.137, true, true)]);
   ok('W2 size lowers the limit (r 18.378: 4.87 rad/s)', near(X.maxTurnRate(18.378, false, true), law(18.378)) && X.maxTurnRate(18.378, false, true) < 4.87);
-  ok('W3 beyond the data: enemies keep the largest measured size, we follow the line',
-    near(X.maxTurnRate(25, false, false), law(21.6)) && near(X.maxTurnRate(25, false, true), law(25)) && near(X.maxTurnRate(20, false, false), law(20)));
+  ok('W3 beyond the line: enemies keep the largest measured size, we follow our measured table',
+    near(X.maxTurnRate(25, false, false), law(21.6)) && near(X.maxTurnRate(25, false, true), 3.739) && near(X.maxTurnRate(20, false, false), law(20)));
+  ok('W3b own table: continuous at r 21.6, interpolated, flat 1.348 (boost 1.145) from r 37.6',
+    near(X.maxTurnRate(21.6, false, true), law(21.6)) && near(X.maxTurnRate(36.5, false, true), (1.661 + 1.467) / 2)
+    && near(X.maxTurnRate(45, false, true), 1.348) && near(X.maxTurnRate(60, false, true), 1.348)
+    && Math.abs(X.maxTurnRate(53, true, true) - 1.145) < 0.002,
+    [X.maxTurnRate(36.5, false, true), X.maxTurnRate(45, false, true), X.maxTurnRate(53, true, true)]);
   ok('W4 below the data / unknown size: the smallest measured size',
     near(X.maxTurnRate(10, false, true), law(13.1)) && near(X.maxTurnRate(undefined, false, false), law(13.1)));
   const big = snake('me', 0, 0, 0, 900, [[-60, 0]]);
@@ -302,8 +307,20 @@ const S = (me, P, extra = {}) => ({
   X.simulateHead(0, 0, 0, 0, P.baseSpeed, 0, P.baseSpeed, P, out);
   const straightC = X.scoreTrajectory(out, [oc], halves(P), P);
   const plan = X.planMove(S(me, P, { enemies: [crosser], foods: pellets(320, 0, 10, 3) }), P);
-  ok('I2 crossing head ahead: no contact, much less risk than straight on', !plan.unsafe && plan.risk < straightC.risk - 0.3,
+  // Risk adds up only until a path's hit, so with interceptBoost (every head may
+  // boost) the straight path that hits at 1.3 s carries less of it than the escape.
+  ok('I2 crossing head ahead: straight on hits it, the chosen path makes no contact', !plan.unsafe && straightC.hitT !== Infinity,
     { heading: deg(plan.heading), risk: plan.risk, straight: straightC });
+  // A cruising head 260 u to the side cannot reach our line at its own speed
+  // within the horizon, but can by boosting (free live, 3 of 5 killers in run 4).
+  const cruiser = snake('k', 200, 260, 0, 40, [[100, 260]]);
+  const Poff = { ...P, interceptBoost: false };
+  X.simulateHead(0, 0, 0, 0, P.baseSpeed, 0, P.baseSpeed, P, out);
+  const onB = X.scoreTrajectory(out, [X.buildObstacle(cruiser, me.headRadius, P)], halves(P), P);
+  const offB = X.scoreTrajectory(out, [X.buildObstacle(cruiser, me.headRadius, Poff)], halves(P), Poff);
+  ok('I3 interceptBoost: a cruising head that can boost across our line adds risk, at its own speed none',
+    P.interceptBoost === true && onB.hitT === Infinity && offB.hitT === Infinity && onB.risk > offB.risk + 0.05,
+    { on: onB, off: offB, ib: P.interceptBoost });
   // With nothing worth chasing, roam must not pick a side by itself.
   const roam = X.planMove(S(me, P), P);
   ok('R1 roam with no threat holds the heading', roam.goal.kind === 'roam' && Math.abs(roam.heading) < 0.2, deg(roam.heading));
@@ -312,7 +329,8 @@ const S = (me, P, extra = {}) => ({
   // to one side, the planner must not flip to the mirror-image side.
   const me2 = ME(0, 0, 0);
   const P2 = params(me2);
-  const wall = snake('w', 170, 500, Math.PI / 2, 80, [[170, -500]]);
+  // head 1,400 u off: beyond a boosting head's reach in the horizon, so both ways stay equal
+  const wall = snake('w', 170, 1400, Math.PI / 2, 80, [[170, -1400]]);
   const behind = pellets(330, 0, 8, 1); // goal straight ahead, behind the wall: both escapes equal
   const left = X.planMove(S(me2, P2, { enemies: [wall], foods: behind, prevCmd: Math.PI / 2 }), P2);
   const right = X.planMove(S(me2, P2, { enemies: [wall], foods: behind, prevCmd: -Math.PI / 2 }), P2);
