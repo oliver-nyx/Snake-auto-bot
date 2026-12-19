@@ -4,6 +4,7 @@
 // offline analysis (scripts/tracks.js).
 const fs = require('fs');
 const path = require('path');
+require('./lib/env').loadProjectEnv();
 const { chromium } = require('playwright-core');
 const wire = require('./lib/legacy-wire');
 const { openCapture, socketLabel } = require('./lib/capture');
@@ -36,6 +37,8 @@ const STUCK_S = +(process.env.STUCK_S || 45);
 // scripts/login.js saved (live-out/auth-state.json). The game frame must still be
 // a demo session (?demo=true): any other frame ends the run before the bot acts.
 const LOGIN = process.env.LOGIN === '1';
+// LIVE_VISIBLE=1: real Chrome window (for watching/recording); default is headless.
+const LIVE_VISIBLE = process.env.LIVE_VISIBLE === '1';
 const AUTH_STATE = path.join(OUT, 'auth-state.json');
 if (LOGIN && !fs.existsSync(AUTH_STATE)) { console.error(`LOGIN=1: no saved session at ${AUTH_STATE}; run npm run login first`); process.exit(2); }
 const isDemoUrl = (u) => { try { return new URL(u).searchParams.get('demo') === 'true'; } catch { return false; } };
@@ -206,11 +209,15 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
 (async () => {
   // HOST_RULES='MAP 1win.com <ip>' bypasses a local resolver that returns no address for the 1win host.
   const hostRules = process.env.HOST_RULES ? [`--host-resolver-rules=${process.env.HOST_RULES}`] : [];
-  const browser = await chromium.launch({ channel: 'chrome', headless: true,
-    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required', ...hostRules] });
-  const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 }, locale: 'en-US',
+  const launchArgs = ['--autoplay-policy=no-user-gesture-required', ...hostRules];
+  if (!LIVE_VISIBLE) launchArgs.unshift('--enable-unsafe-swiftshader', '--use-angle=swiftshader');
+  const browser = await chromium.launch({ channel: 'chrome', headless: !LIVE_VISIBLE, args: launchArgs });
+  const viewport = LIVE_VISIBLE ? null : { width: 1600, height: 900 };
+  const videoSize = { width: 1600, height: 900 };
+  const ctx = await browser.newContext({ viewport, locale: 'en-US',
     ...(LOGIN ? { storageState: AUTH_STATE } : {}),
-    ...(VIDEO_DIR ? { recordVideo: { dir: VIDEO_DIR, size: { width: 1600, height: 900 }, fps: VIDEO_FPS } } : {}) });
+    ...(VIDEO_DIR ? { recordVideo: { dir: VIDEO_DIR, size: videoSize, fps: VIDEO_FPS } } : {}) });
+  if (LIVE_VISIBLE) console.log('[live] LIVE_VISIBLE=1: Chrome window open — keep it in the foreground while recording');
   await ctx.addInitScript({ content: INIT });
   const page = await ctx.newPage();
   const videoT0 = Date.now(); // recording starts with the page
@@ -490,6 +497,7 @@ const cap = openCapture(path.join(OUT, 'captures', `cap-${stamp}.jsonl.gz`), {
   }));
   const report = {
     durationS: DURATION_MS / 1000,
+    headless: !LIVE_VISIBLE,
     botCfgOverride: BOT_CFG,
     login: LOGIN ? { loggedIn } : null,
     lifeTable: lifeRows,

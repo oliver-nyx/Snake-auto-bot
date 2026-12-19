@@ -1,18 +1,23 @@
 // Logs in to the 1win account and keeps the session for the live harness
-// (LOGIN=1 node scripts/live-demo.js). The site shows a slider puzzle on login; a
-// person solves it, nothing here tries to.
+// (LOGIN=1 node scripts/live-demo.js). Login shows a GeeTest slider puzzle.
 //
 // Default: an ordinary Chrome window opens with its own profile folder and no
 // Playwright control. Type the email and password, press Log in, solve the puzzle,
 // then close the window. The session is read from that profile and checked the way
 // live-demo.js uses it (headless Chrome, fresh context with the saved state).
-// Two slides in the Playwright-controlled window (2026-12-18) both ended with the
-// form back and no login.
 //
-// LOGIN_BROWSER=playwright: the Playwright-controlled window instead; with
-// VR_LOGIN_EMAIL and VR_LOGIN_PASSWORD set it fills in and sends the form once.
+// With any solver API key set (CapSolver, 2Captcha, CapMonster, NextCaptcha), Playwright
+// mode runs automatically. Keys and CAPTCHA_PROVIDER_ORDER live in env / live-out/login.env.
+// LOGIN_BROWSER=chrome forces the manual Chrome profile window.
+//
+// LOGIN_BROWSER=playwright: Playwright-controlled window (same as when CapMonster is set).
 //
 //   npm run login                 HOST_RULES as for live-demo.js
+//   CAPSOLVER_API_KEY / 2CAPTCHA_KEY / CAPMONSTER_API_KEY / NEXTCAPTCHA_API_KEY
+//   CAPTCHA_PROVIDER_ORDER        default capsolver,2captcha,capmonster,nextcaptcha
+//   RECAPTCHA_SITE_KEY            optional fallback if login shows reCAPTCHA
+//   .env                          project root (gitignored); see .env.example
+//   live-out/login.env            alternate location (also gitignored)
 //   LOGIN_WAIT_S                  how long to wait for the login (default 1800; 600 with playwright)
 //   CHROME_PATH                   chrome.exe when it is not in a standard place
 //
@@ -25,17 +30,29 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { chromium } = require('playwright-core');
 const account = require('./lib/account');
+const { primeGeeTestHooks } = require('./lib/geetest');
 
 const OUT = path.join(__dirname, '..', 'live-out');
 const AUTH_STATE = path.join(OUT, 'auth-state.json');
 const PROFILE = path.join(OUT, 'chrome-profile');
 const TARGET_URL = 'https://1win.com/casino/play/v_viperroyale:viperroyale';
-const AUTOMATED = process.env.LOGIN_BROWSER === 'playwright';
+
+const { loadProjectEnv } = require('./lib/env');
+loadProjectEnv();
+
+const { hasAnySolverKey } = require('./lib/captcha-solvers');
+const forceChrome = process.env.LOGIN_BROWSER === 'chrome';
+const solverEnabled = hasAnySolverKey();
+const AUTOMATED = process.env.LOGIN_BROWSER === 'playwright' || (!forceChrome && solverEnabled);
 const WAIT_MS = 1000 * +(process.env.LOGIN_WAIT_S || (AUTOMATED ? 600 : 1800));
 const HOST_RULES = process.env.HOST_RULES ? [`--host-resolver-rules=${process.env.HOST_RULES}`] : [];
 const creds = { email: process.env.VR_LOGIN_EMAIL || '', password: process.env.VR_LOGIN_PASSWORD || '' };
 delete process.env.VR_LOGIN_EMAIL;
 delete process.env.VR_LOGIN_PASSWORD; // not inherited by the browser process
+if (AUTOMATED && solverEnabled && (!creds.email || !creds.password)) {
+  console.error('[login] automated login needs VR_LOGIN_EMAIL and VR_LOGIN_PASSWORD (.env or live-out/login.env)');
+  process.exit(2);
+}
 
 function chromePath() {
   const tail = path.join('Google', 'Chrome', 'Application', 'chrome.exe');
@@ -111,7 +128,9 @@ async function automatedWindowLogin() {
   const browser = await chromium.launch({ channel: 'chrome', headless: false, args: HOST_RULES });
   try {
     const ctx = await browser.newContext({ viewport: null, locale: 'en-US', ...(fs.existsSync(AUTH_STATE) ? { storageState: AUTH_STATE } : {}) });
+    await primeGeeTestHooks(ctx);
     const page = await openPage(ctx);
+    const sniffer = account.installGeeTestSniffer(page);
     if (await account.isLoggedIn(page)) {
       await ctx.storageState({ path: AUTH_STATE });
       console.log('[login] already logged in');
@@ -120,12 +139,27 @@ async function automatedWindowLogin() {
     if (!(await account.openLoginForm(page))) throw new Error('no Login button on the page');
     if (creds.email && creds.password) {
       await account.submitLogin(page, creds);
-      console.log('[login] form sent; if a puzzle shows, solve it in the browser window');
+      console.log(solverEnabled ? '[login] form sent; waiting for puzzle / captcha solver' : '[login] form sent; if a puzzle shows, solve it in the browser window');
     } else {
       console.log('[login] enter your email and password in the browser window, press Log in, and solve the puzzle if one shows');
     }
-    const r = await account.waitLoggedIn(page, WAIT_MS, () => { console.log('[login] puzzle shown: slide the piece into place in the window'); });
-    if (!r.ok) throw new Error(`not logged in: ${r.reason}`);
+    const r = await account.waitLoggedIn(page, WAIT_MS, async () => {
+      if (solverEnabled) {
+        console.log('[login] puzzle shown: solving via captcha API…');
+        const s = await account.solveLoginPuzzle(page, sniffer);
+        if (s.version) {
+          console.log(`[login] ${s.provider} GeeTest v${s.version} (${s.how || 'tokens'}${s.dragged ? `, slider ${s.dragged}` : ''})`);
+        }
+        await page.waitForTimeout(3000);
+        return true;
+      }
+      console.log('[login] puzzle shown: slide the piece into place in the window');
+      return true;
+    });
+    if (!r.ok) {
+      await page.screenshot({ path: path.join(OUT, 'login-fail.png') }).catch(() => {});
+      throw new Error(`not logged in: ${r.reason} (screenshot: live-out/login-fail.png)`);
+    }
     await page.waitForTimeout(2000);
     await ctx.storageState({ path: AUTH_STATE });
   } finally {

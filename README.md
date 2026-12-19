@@ -86,7 +86,7 @@ npm run tracks     # offline analysis of all live captures (players' movement, m
 - `HALF`: the arena's half size (default 1300; live 1224.9–1365.4). `FOODS`: pellets kept in the arena (default 220 × (HALF / 1300)², the default density).
 - The summary line counts deaths at the wall separately: `deaths/min 0.22 (wall 4 of 94)`. A wall death is the head centre crossing the border, as live (docs/PROTOCOL.md); `WALL_EDGE=1` counts the head's edge instead, the rule before 4.3.3's runs.
 
-`npm run live` opens the 1win page in headless Chrome, clicks **Demo mode**, injects `dist/bot-iife.js` into the game frame at document-start, and measures from the network layer:
+`npm run live` opens the 1win page in headless Chrome, clicks **Demo mode**, injects `dist/bot-iife.js` into the game frame at document-start, and measures from the network layer. Set **`LIVE_VISIBLE=1`** for a normal visible Chrome window (keep it in the foreground while recording).
 
 - input frames per connection (sequence duplicates / reordering),
 - whether each on-wire input frame carries the bot's direction,
@@ -119,8 +119,9 @@ Long runs:
 **Logged in (`LOGIN=1`).** By default the harness plays the demo logged out. To play it logged in to your 1win account:
 
 1. `npm run login` opens a visible Chrome window on the game page with the Login dialog's Email tab.
-   - With `VR_LOGIN_EMAIL` and `VR_LOGIN_PASSWORD` set, it fills the form in and sends it; otherwise type them into the window yourself.
-   - 1win then shows a slider puzzle ("Slide to complete the puzzle"). Solve it in the window. Nothing in the project tries to solve it.
+   - Copy `.env.example` to `.env` (gitignored) with `VR_LOGIN_EMAIL`, `VR_LOGIN_PASSWORD`, and captcha solver keys; `npm run login` and `npm run live` load it automatically.
+   - With credentials in `.env`, Playwright fills the form; otherwise type them into the window yourself.
+   - 1win then shows a GeeTest slider puzzle ("Slide to complete the puzzle"). Solve it in the window, or configure solver keys in `.env` so `npm run login` solves it automatically (`CAPTCHA_PROVIDER_ORDER`, default `2captcha,capsolver,capmonster,nextcaptcha`).
    - It waits `LOGIN_WAIT_S` (default 600) s, then saves the session to `live-out/auth-state.json`.
 2. `LOGIN=1 npm run live` (with `HOST_RULES` if needed) loads that session headless and checks that the page is logged in. If the session has expired, it stops and asks for `npm run login` again. At the end of a run it saves the refreshed session.
 
