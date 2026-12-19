@@ -5,8 +5,9 @@
   "description": "Tampermonkey auto-player for Viper Royale (WebSocket EntityList + steering)",
   "scripts": {
     "build": "node scripts/build-iife.js",
-    "test": "node scripts/build-iife.js && node test/hijack.js && node test/v34.js && node test/planner.js && node test/wire.js && node test/tracks.js",
+    "test": "node scripts/build-iife.js && node test/hijack.js && node test/v34.js && node test/planner.js && node test/wire.js && node test/tracks.js && node test/v43.js && node test/walls.js && node test/scale.js",
     "live": "node scripts/build-iife.js && node scripts/live-demo.js",
+    "login": "node scripts/login.js",
     "sim": "node scripts/build-iife.js && node scripts/latency-sim.js",
     "tracks": "node scripts/tracks.js"
   },

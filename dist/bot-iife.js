@@ -80,15 +80,38 @@
     bodySoft: 45,               // band beyond contact where body proximity costs risk
     interceptW: 2.5,            // risk weight: an enemy head can reach a point of our path first
     interceptSec: 0.4,          // its lead (s) at which that risk is full
+    // Boosting costs no food live. All 4 snakes that killed us in survival run 4 were
+    // boosting at the hit; 2 started 0.6 and 1.0 s before it (capture 20261218-192827
+    // c1, c2). Simulator, 84 seeds × 300 s per arm, deaths off → on: giant with
+    // 14 enemies 426 → 299, giant by the walls 81 → 69, small snakes 458 → 293 and
+    // 188 → 124 (reference settings); food/min −7, −1, −20, −10%.
+    interceptBoost: true,       // that head may boost rather than keep its current speed
     switchMargin: 0.2,          // score a new heading must gain over the current command
-    borderSoft: 220,            // distance from the (projected) border where risk starts
+    steadyW: 0.25,              // cost of a command's turn from the current one, per π
+    borderSoft: 220,            // distance from the (projected) border where risk starts; at most 0.4 × half
     borderHard: 40,             // distance from the border that counts as a collision
     borderLookaheadSec: 2.0,    // status/goal filter: border as it will be this far ahead
     horizonSec: 1.3,            // planning horizon after our input takes effect
+    // Wall handling of big snakes (4.3.2). Simulator, 3.5k-food snake, 4 enemies,
+    // kills, remains by the walls, 420 min per arm: wall deaths 49 (4.3.1), 53
+    // without recovery, 0 with all three; deaths/min 0.295 → 0.195.
+    wallRecovery: true,         // a path must end where a half circle still clears the wall (recoveryGap)
+    trapFullU: 20,              // u of missing room that cost a path as much as a hit (2–20: same corner replays)
+    turnReverseW: 3,            // cost of reversing a turn under way; 0 / 1 / 3: 0.233 / 0.207 / 0.195 deaths/min, food −7%
+    // The server ends a snake at the wall when its head centre crosses ±half:
+    // last 'T' centre gaps 6, 2 and 5 u at radius 13, 34 and 42 (3 boundary
+    // deaths, captures 20261218-153444 c0/c1, 20261218-170213 c2).
+    wallDeathTier: true,        // past the hard margin, rank paths by real contact (scoreTrajectory deadT)
+    wallKillGap: 8,             // centre gap (u) counted as contact: one tick of travel short of the rule
     stepSec: 0.06,
     headings: 32,
     // Goals
     foodRange: 900,
+    // Goal choice (food races, body zones, cut-offs, calm points) weighs at most
+    // this many snakes, the nearest heads; path safety weighs every snake that
+    // can reach a path (obstaclesInReach). Planner at 3,200 snakes of 150
+    // vertices: 120 ms/tick in 4.3.4, 43 ms with the reach cut alone.
+    goalObstacleMax: 256,
     aggression: 1.0,            // weight on cut-off kills
     cutSafetySec: 0.2,          // extra lead over an enemy head when crossing its path
     leaderAggressionMul: 0.3,   // while #1 on the leaderboard
@@ -122,11 +145,57 @@
     // non-resumed lives of 64 (3 resumed reconnects kept their old heading), and
     // initial_state preceded the client's first frame in only 17 of 64.
     spawnHold: true,
+    // Collect (cash-out), the game's win: send {type:'cashout'} at cashout_rule's
+    // cashout_min_food (500 in the demo), survive the countdown, then cross the
+    // border while the exit window is open (client help: "survive 30 seconds,
+    // then cross the edge during the 15-second exit window"). Food falling below
+    // the minimum cancels (cashout_cancelled food_below_minimum).
+    collectEnabled: true,
+    collectMarginFood: 15,      // request only this far above the minimum
+    collectCountdownSec: 30,
+    collectWindowSec: 15,
+    // In the last collectStageLeadSec of the countdown the head moves toward the
+    // nearest wall only while that wall is more than collectReachSec of cruise
+    // away (window 15 s). Live arenas (half 1224.9–1365.4) are always within
+    // reach; in the simulator, waiting near the wall the whole countdown won
+    // 69.6% of collects against 83.5% without staging (48 seeds each).
+    // Farther walls (arenas larger than live) start the stage earlier, and a head
+    // that cannot reach its stage or exit point at cruise in time boosts
+    // (collectStageLead, collectNeedsBoost; boosting costs no food).
+    collectStageLeadSec: 10,
+    collectReachSec: 8,
+    // Countdown goal: open space (calmGoal) instead of food. Simulator, 96 seeds
+    // each, collect from mid-life: countdown deaths 13 against 30, collects won
+    // 174 of 196 against 168 of 203.
+    collectCalm: true,
+    collectExitBoost: false,    // goal boost toward the wall in the exit window (boostClearance applies)
+    collectPadExtra: 6,         // clearance added while collecting
+    collectRiskMul: 1.6,        // risk weight multiplier while collecting
+    // Input pacing. The client sends one 0x49 per rendered frame; live in the
+    // headless harness that was 3.4–3.9 frames/s (median gap 258–303 ms), so the
+    // bot's command waited for the next frame. When no input frame has gone out
+    // for this long, the bot sends one through the client's own sender (its
+    // inputSeq, no second sequence).
+    inputIntervalMs: 45,
+    // Exact heads from the server's 'T' frames: each tick carries every visible
+    // snake's heading and boost; the head moves after the turn at that tick's
+    // speed (docs/PROTOCOL.md: regular intervals p99 0.0096 u, n 15,191; every
+    // miss within one boost step, corrected at the next sync). The client's
+    // render-time positions were 37 u off (p50, enemies within 300 u).
+    exactTracks: true,
+    // Page stalls: live, no input left the page for 2.2 s and the server ran a
+    // fresh snake into the border on its last command. A command whose straight
+    // continuation for this long reaches the border is penalized.
+    stallSec: 1.5,
+    stallW: 3,
     // Boost (server: BOOST_DENIED low_food below some food level)
     boostEnabled: true,
     boostMinFood: 12,
     boostMinValue: 9,           // race for a cluster only if it is worth at least this
     boostDuty: 0.45,            // max boosting fraction (EMA over ~5 s), escapes exempt
+    // Goal boosts (races, cuts) only with no enemy head this close; live, 4 of 7
+    // deaths came within 0.8 s of a boost started 190–340 u from the killer.
+    boostClearance: 300,
     goldenBallValue: 40,        // unknown: food-equivalent value of the golden ball
     // Vision fallback (pointer wander before the local snake is known)
     useVisionFallback: true,
@@ -148,7 +217,7 @@
     interceptW: [1, 4],
   };
   const CFG_DEFAULTS = Object.fromEntries(TUNE_KEYS.map((k) => [k, CFG[k]]));
-  const BOT_VERSION = '4.2.2';
+  const BOT_VERSION = '4.4.0';
 
   function loadPersistedCfg() {
     if (!CFG.autoTuneEnabled) return;
@@ -275,6 +344,13 @@
     leaderboard: { top: [], at: 0 }, // lobby-wide top 10 by food_held
     golden: { phase: '', x: 0, y: 0, value: 0, at: 0 },
     boostDeniedAt: 0,
+    lastWireInputAt: 0,    // any 0x49 frame on the wire (client's or the bot's)
+    // Server-side head of every snake in view, from raw 'T' frames (exactTracks).
+    tracks: new Map(),     // id → {x, y, a, boost, tick, at, anchored, food, r, flags, countdown, window}
+    lastTailsAt: 0,
+    lastTailsTick: null,
+    cashoutMinFood: 500,   // cashout_rule / cashout_response
+    collect: newCollectState(),
   };
 
   // Maximum turn rate (rad/s) vs a snake's baseRadius r (SPAWN/SYNC), fitted
@@ -283,8 +359,17 @@
   // (food 10–776; above r 18.9 only our own snake, which follows the same line
   // within 0.5%; a refit on 741 players moved a and b by < 0.05%). The welcome
   // turn_rate (6.09 then) is ≈ the line at r = 10, below any live snake; the
-  // law is assumed to scale with it. minRate only guards the extrapolation.
-  const TURN_LAW = { a: 7.4661, b: -0.14146, boostFactor: 0.8502, fitTurnRate: 6.09, rMin: 13.1, rMax: 21.6, minRate: 1.5 };
+  // law and the table below are assumed to scale with it.
+  const TURN_LAW = { a: 7.4661, b: -0.14146, boostFactor: 0.8502, fitTurnRate: 6.09, rMin: 13.1, rMax: 21.6 };
+  // Our own snake past rMax: [r, cruise rad/s], the largest per-tick turn in 1 u
+  // radius bins (4 captures, 2026-12-18; our snake grown to r 53.6, food 14,108;
+  // 460–4,800 ticks per bin). Past r 22 the rate falls faster than the line, and
+  // from r ≈ 37.6 it is flat at 1.348 (boosting 1.145) up to r 53.6. Each value
+  // is the bin's maximum placed at the bin's lower edge, and the curve steepens,
+  // so interpolation errs toward less turn. Flat past the last point (not measured beyond r 53.6).
+  const OWN_TURN_TABLE = [[21.6, 4.4106], [22, 4.287], [23, 4.132], [24, 3.904], [25, 3.739], [26, 3.591], [27, 3.402],
+    [28, 3.231], [29, 3.041], [30, 2.851], [31, 2.648], [32, 2.449], [33, 2.270], [34, 2.067], [35, 1.856], [36, 1.661],
+    [37, 1.467], [37.6, 1.348]];
 
   function ensureSnake(id) {
     let s = EntityList.get(id);
@@ -438,6 +523,7 @@
     state.boostDuty = 0;
     state.goal = null;
     World.golden.phase = '';
+    World.collect = collectReduce(World.collect, { type: 'newLife' }, Date.now());
   }
 
   function getSession() {
@@ -451,7 +537,7 @@
       bestPeak: 0,
       sumPeak: 0,
       peaks: [],
-      byClass: { boundary: 0, player: 0, net: 0, other: 0 },
+      byClass: { win: 0, boundary: 0, player: 0, net: 0, other: 0 },
       leaderDeaths: 0,
       kills: 0,
       sumLifeSec: 0,
@@ -471,7 +557,8 @@
     if (peak > s.bestPeak) s.bestPeak = peak;
     const cls = classifyDeath(entry.reason);
     s.byClass[cls] = (s.byClass[cls] || 0) + 1;
-    if (entry.wasLeader) s.leaderDeaths = (s.leaderDeaths || 0) + 1;
+    if (entry.wasLeader && cls !== 'win') s.leaderDeaths = (s.leaderDeaths || 0) + 1;
+    if (cls === 'win') s.collected = (s.collected || 0) + (Number(entry.amount) || 0);
     s.kills = (s.kills || 0) + (entry.kills || 0);
     s.sumLifeSec = (s.sumLifeSec || 0) + (entry.lifeSec || 0);
     try { localStorage.setItem(SESSION_KEY, JSON.stringify(s)); } catch (_) {}
@@ -495,6 +582,8 @@
       World.localId = e.id;
       World.rawWelcomeAt = Date.now();
       resetBorder(World.border); // new connection: wait for its border_state
+      World.tracks.clear();
+      World.lastTailsTick = null;
       onSpawnSession();
       applyWelcomeCfg(e.cfg, e);
       const me = ensureSnake(e.id);
@@ -561,10 +650,35 @@
       if (mapHalf !== null) World.halfSize = mapHalf;
     } else if (e.type === 'economics_info') {
       World.entryFee = finiteOrNull(e.entry_fee);
+    } else if (e.type === 'cashout_rule') {
+      const m = firstPositive(e.cashout_min_food);
+      if (m !== null) World.cashoutMinFood = m;
+    } else if (typeof e.type === 'string' && e.type.startsWith('cashout_')) {
+      const ev = collectEventOf(e, World.localId);
+      if (ev) {
+        if (ev.minFood) World.cashoutMinFood = ev.minFood;
+        World.collect = collectReduce(World.collect, ev, Date.now());
+      }
     } else if (e.type === 'leaderboard') {
       World.leaderboard = { top: parseLeaderboardTop(e.top), at: Date.now() };
     } else if (typeof e.type === 'string' && e.type.startsWith('golden_ball_')) {
       applyGoldenBall(World.golden, e, Date.now());
+    }
+  }
+
+  // Server collect messages (client _handleJson): cashout_response {success,
+  // reason, cashout_min_food}, cashout_window_open, cashout_cancelled {reason},
+  // cashout_expired, cashout_success {snake_id, amount} (also sent for others).
+  function collectEventOf(e, localId) {
+    switch (e.type) {
+      case 'cashout_response':
+        return { type: 'response', success: !!e.success, reason: e.reason, minFood: firstPositive(e.cashout_min_food) };
+      case 'cashout_window_open': return { type: 'window' };
+      case 'cashout_cancelled': return { type: 'cancelled', reason: e.reason };
+      case 'cashout_expired': return { type: 'expired' };
+      case 'cashout_success':
+        return !e.snake_id || e.snake_id === localId ? { type: 'success', amount: e.amount } : null;
+      default: return null;
     }
   }
 
@@ -598,8 +712,32 @@
     g.at = nowMs;
   }
 
+  function onLegacyTails(u8, nowMs) {
+    const f = parseLegacyTails(u8);
+    if (!f) return;
+    applyTailsFrame(World.tracks, f, World, nowMs);
+    World.lastTailsAt = nowMs;
+    World.lastTailsTick = f.tick;
+  }
+
+  // 'K' ver 1: varint seq, then the victim's u8-length id.
+  function legacyKillVictim(u8) {
+    if (u8.length < 4 || u8[0] !== LEGACY_KILL_OP || u8[1] !== 1) return null;
+    let o = 2;
+    while (o < u8.length && (u8[o] & 128)) o++;
+    o++;
+    const len = u8[o++];
+    if (!len || o + len > u8.length) return null;
+    let id = '';
+    for (let k = 0; k < len; k++) id += String.fromCharCode(u8[o + k]);
+    return id;
+  }
+
   function parseBinary(buf) {
     if (buf.byteLength < 1) return;
+    const head = new Uint8Array(buf);
+    if (head[0] === LEGACY_TAILS_OP) { onLegacyTails(head, Date.now()); return; }
+    if (head[0] === LEGACY_KILL_OP) { const v = legacyKillVictim(head); if (v) World.tracks.delete(v); return; }
     const r = new Bin(buf);
     const op = r.u8();
     switch (op) {
@@ -766,6 +904,112 @@
     });
   }
 
+  // ===================== Legacy 'T' frames → exact heads (pure) ============
+  // Live demo server: op 84 ver 4, one frame per server tick (docs/PROTOCOL.md;
+  // same layout as scripts/lib/legacy-wire.js decodeTails). Positions f32,
+  // angle u16/65536·2π, ids u8-length latin1.
+  const LEGACY_TAILS_OP = 84;
+  const LEGACY_KILL_OP = 75;
+  function parseLegacyTails(u8) {
+    const n = u8.length;
+    if (n < 2 || u8[0] !== LEGACY_TAILS_OP || u8[1] !== 4) return null;
+    const dv = new DataView(u8.buffer, u8.byteOffset, n);
+    let o = 2;
+    const varint = () => {
+      let r = 0, s = 0;
+      while (o < n) { const b = u8[o++]; r += (b & 127) * Math.pow(2, s); if (!(b & 128)) break; s += 7; }
+      return r;
+    };
+    const f32 = () => { const v = dv.getFloat32(o, true); o += 4; return v; };
+    const ang = () => { const v = (dv.getUint16(o, true) / 65536) * TWO_PI; o += 2; return v; };
+    const out = { seq: varint(), serverTime: varint(), tick: varint(), entries: [], exact: false };
+    const count = varint();
+    try {
+      for (let i = 0; i < count; i++) {
+        if (n - o < 2) return out;
+        const kind = u8[o++], idLen = u8[o++];
+        if (idLen === 0 || idLen > 32 || idLen > n - o) return out;
+        let id = '';
+        for (let k = 0; k < idLen; k++) id += String.fromCharCode(u8[o++]);
+        const e = { kind, id };
+        if (kind === TAIL.SPAWN || kind === TAIL.SYNC) {
+          e.angle = ang(); e.x = f32(); e.y = f32(); e.food = varint();
+          if (kind === TAIL.SPAWN) e.skin = u8[o++];
+          e.flags = u8[o++];
+          if (e.flags & 2) e.countdown = u8[o++];
+          if (e.flags & 4) e.cashoutWindow = u8[o++];
+          e.baseRadius = f32();
+          if (kind === TAIL.SPAWN) {
+            const np = varint();
+            if (np > 1000) return out;
+            o += 8 * np; // body path: bodies come from the client's snake map
+            if (o > n) return out;
+            if (n - o > 0) { // the client reads a name whenever bytes remain
+              const nl = u8[o++];
+              if (nl > 0 && nl <= n - o) { e.name = TD.decode(u8.subarray(o, o + nl)); o += nl; }
+            }
+          }
+        } else if (kind === TAIL.UPDATE) {
+          e.angle = ang();
+          const fl = u8[o++];
+          e.boost = (fl & 1) !== 0;
+          if (fl & 2) { e.x = f32(); e.y = f32(); }
+        } else if (kind !== TAIL.CLEAR) {
+          return out;
+        }
+        out.entries.push(e);
+      }
+      out.exact = o === n;
+    } catch (_) { /* overrun: exact stays false */ }
+    return out;
+  }
+
+  // Server motion rule (docs/PROTOCOL.md, checked on 5,646 sync intervals): each
+  // tick the heading turns first, then the head moves speed/tickRate along the
+  // new heading at that tick's speed (boost flag). Remote snakes get a position
+  // only in SPAWN/SYNC (every ~10 ticks); between them the head is integrated
+  // from the per-tick headings, which lands on the next sync to 0.0 u.
+  // A track not updated for more than MAX_TRACK_GAP ticks is no longer anchored.
+  const MAX_TRACK_GAP = 5;
+  // The server's last word on a snake it is about to clear can be a sync with
+  // every field zero (capture 20261218-170213 c0, tick 13837989: x 0, y 0,
+  // angle 0, food 0, flags 0, 718 u from the snake; the clear came next tick).
+  const isRemovalSync = (e) => e.kind === TAIL.SYNC && e.x === 0 && e.y === 0 && e.food === 0 && e.angle === 0;
+
+  function applyTailsFrame(tracks, f, cfg, nowMs) {
+    const dt = 1 / (cfg.tickRate || 20);
+    for (const e of f.entries) {
+      if (e.kind === TAIL.CLEAR || isRemovalSync(e)) { tracks.delete(e.id); continue; }
+      let t = tracks.get(e.id);
+      if (e.kind === TAIL.SPAWN || e.kind === TAIL.SYNC) {
+        if (!t) {
+          t = { id: e.id, x: 0, y: 0, a: 0, boost: false, tick: f.tick, at: nowMs, anchored: false, food: 0, r: 0, flags: 0, countdown: null, window: null };
+          tracks.set(e.id, t);
+        }
+        Object.assign(t, { x: e.x, y: e.y, a: e.angle, food: e.food, r: e.baseRadius, flags: e.flags,
+          countdown: e.countdown ?? null, window: e.cashoutWindow ?? null, tick: f.tick, at: nowMs, anchored: true });
+        continue;
+      }
+      if (!t) continue; // like the client: updates for snakes never spawned are ignored
+      const steps = f.tick - t.tick;
+      if (e.x !== undefined) {
+        t.x = e.x; t.y = e.y; t.anchored = true;
+      } else if (t.anchored && steps >= 1 && steps <= MAX_TRACK_GAP) {
+        const step = (e.boost ? cfg.boostSpeed : cfg.baseSpeed) * dt;
+        const a0 = t.a, da = normAngle(e.angle - a0);
+        for (let k = 1; k <= steps; k++) {
+          const a = a0 + (da * k) / steps; // ticks never sent: heading interpolated
+          t.x += Math.cos(a) * step; t.y += Math.sin(a) * step;
+        }
+      } else if (steps > MAX_TRACK_GAP) {
+        t.anchored = false;
+      }
+      t.a = e.angle; t.boost = !!e.boost;
+      if (f.tick > t.tick) t.tick = f.tick;
+      t.at = nowMs;
+    }
+  }
+
   // Attach parser to the early WebSocket hook and replay queued frames.
   window.__vrOnWsOpen = (ws) => { bindWs(ws); };
   window.__vrOnWsClose = (ws) => {
@@ -773,6 +1017,7 @@
       World.connected = false;
       EntityList.clear();
       FoodList.clear();
+      World.tracks.clear();
     }
   };
   function ingestWsData(data) {
@@ -982,6 +1227,7 @@
       shift += 7;
     }
     if (seq > World.lastWireSeq) World.lastWireSeq = seq;
+    World.lastWireInputAt = Date.now();
     if (!World.botInjecting) {
       World.sawGameInput = true;
       World.lastGameInputAt = Date.now();
@@ -1071,6 +1317,7 @@
     goal: null,
     safeT: 0,            // collision-free seconds on the chosen move (capped at the horizon)
     risk: 0,
+    trap: 0,             // u the chosen path's end lacks to clear the wall on a half circle (0: clears)
     planMs: 0,
     rttMs: null,
     staleSec: 0,         // age of our own position beyond one server tick
@@ -1180,8 +1427,21 @@
   function maxTurnRate(r, boosting, own) {
     const L = TURN_LAW;
     const rr = !Number.isFinite(r) ? L.rMin : own ? Math.max(r, L.rMin) : clamp(r, L.rMin, L.rMax);
-    const w = Math.max(L.minRate, (L.a + L.b * rr) * (World.turnRate / L.fitTurnRate));
+    const base = rr <= L.rMax ? L.a + L.b * rr : tableRate(OWN_TURN_TABLE, rr);
+    const w = base * (World.turnRate / L.fitTurnRate);
     return boosting ? w * L.boostFactor : w;
+  }
+
+  // Piecewise-linear [x, y] table; flat past its last point.
+  function tableRate(tab, x) {
+    if (x <= tab[0][0]) return tab[0][1];
+    for (let i = 1; i < tab.length; i++) {
+      if (x <= tab[i][0]) {
+        const [x0, y0] = tab[i - 1], [x1, y1] = tab[i];
+        return y0 + ((y1 - y0) * (x - x0)) / (x1 - x0);
+      }
+    }
+    return tab[tab.length - 1][1];
   }
 
   // Head trajectory with a rate-limited turn: the command already on the wire
@@ -1205,6 +1465,19 @@
       out[2 * i + 1] = y;
     }
     return out;
+  }
+
+  // Heading at the end of the blind window: the early steps of simulateHead.
+  function blindHeading(a, prevCmd, prevSpeed, P, blindCmds) {
+    const nHist = blindCmds ? blindCmds.length >> 1 : 0;
+    for (let i = 0; i < P.steps && i * P.dt < P.blind; i++) {
+      const hist = i < nHist;
+      const v = hist ? blindCmds[2 * i + 1] : prevSpeed;
+      const maxTurn = (v > P.baseSpeed ? P.turnBoost : P.turnCruise) * P.dt;
+      const d = normAngle((hist ? blindCmds[2 * i] : prevCmd) - a);
+      a += d > maxTurn ? maxTurn : (d < -maxTurn ? -maxTurn : d);
+    }
+    return a;
   }
 
   // The command sent at now − blind + τ is the one the server applies at τ, so
@@ -1233,7 +1506,9 @@
     const body = bodyPolyline(e);
     const v = e.isBoosting ? P.boostSpeed : P.baseSpeed;
     const vx = Math.cos(e.angle) * v, vy = Math.sin(e.angle) * v;
-    const lag = P.viewLag + (e.staleSec || 0);
+    // Exact heads are at the server tick our own head is at; client-drawn heads
+    // lag it by the render interpolation (viewLag).
+    const lag = (e.exact ? 0 : P.viewLag) + (e.staleSec || 0);
     const hx = e.x + vx * lag, hy = e.y + vy * lag;
     const rBody = (e.baseRadius || 10) + myRadius + P.pad;
     const rHead = (e.headRadius || 10) + myRadius + P.pad;
@@ -1251,6 +1526,7 @@
     const rContact = rBody - P.pad;
     return {
       id: e.id, name: e.name || e.id, food: e.foodHeld || 0, angle: e.angle, v, vx, vy, x0: e.x, y0: e.y, hx, hy,
+      vReach: P.interceptBoost ? P.boostSpeed : v, // boosting costs no food: any snake can start at once
       turnRate: maxTurnRate(e.baseRadius, false, false), // can drop boost to turn at the cruise limit
       body, rBody, rBody2: rBody * rBody, rSoft: rBody + P.bodySoft, rHead,
       rHit2: rContact * rContact, rHeadHit: rHead - P.pad,
@@ -1269,25 +1545,43 @@
   // until the path first leaves the margin, and depth adds risk; otherwise
   // every candidate is the same step-1 hit and the escape is chosen blind
   // (live: 5 of 7 deaths in one run spent their last 0.2–0.9 s like that).
+  // deadT (P.wallTier): a path that crosses the hard border margin is scanned
+  // on, without more risk, to the first real contact: the head centre within
+  // P.wallKillGap of the wall (the server's rule, PROTOCOL.md) or a body/head
+  // hit. Crossing the margin of a big snake leaves ~85 u of room, so a
+  // margin hit alone is no death. marginOnly: crossed, no contact by the horizon.
   function scoreTrajectory(traj, obs, halves, P, start) {
     let risk = 0;
     let borderHit = start ? start.borderHit : P.borderHard;
     const inside = start && start.inside ? start.inside.slice() : null;
+    let hitT = Infinity;
     for (let i = 0; i < P.steps; i++) {
       const t = (i + 1) * P.dt;
       const x = traj[2 * i], y = traj[2 * i + 1];
-      const gap = halves[i] - Math.max(Math.abs(x), Math.abs(y)) - P.myRadius;
-      if (gap < borderHit) return { hitT: t, risk };
-      if (gap < P.borderHard) risk += (1 - gap / P.borderHard) * 2 * P.borderRiskW * P.dt;
-      else borderHit = P.borderHard;
-      if (gap < P.borderSoft) risk += (1 - gap / P.borderSoft) * P.borderRiskW * P.dt;
+      const edge = Math.max(Math.abs(x), Math.abs(y));
+      const gap = halves[i] - edge - P.myRadius;
+      if (P.borderExit) {
+        // Exit window: reaching the wall ends the round as a win.
+        if (gap < 0) return { hitT: Infinity, risk, exitT: t };
+      } else if (hitT === Infinity) {
+        if (gap < borderHit) {
+          if (!P.wallTier) return { hitT: t, risk };
+          hitT = t;
+        } else {
+          if (gap < P.borderHard) risk += (1 - gap / P.borderHard) * 2 * P.borderRiskW * P.dt;
+          else borderHit = P.borderHard;
+          if (gap < P.borderSoft) risk += (1 - gap / P.borderSoft) * P.borderRiskW * P.dt;
+        }
+      }
+      if (hitT !== Infinity && halves[i] - edge < P.wallKillGap) return { hitT, risk, deadT: t };
+      const scoring = hitT === Infinity;
       for (let j = 0; j < obs.length; j++) {
         const o = obs[j];
         const ix = x - o.hx, iy = y - o.hy;
         const d0 = Math.sqrt(ix * ix + iy * iy);
-        if (o.v > 0 && d0 < o.v * t + o.rHead) {
+        if (scoring && o.vReach > 0 && d0 < o.vReach * t + o.rHead) {
           const turn = Math.abs(normAngle(Math.atan2(iy, ix) - o.angle));
-          const lead = t - (turn / o.turnRate + Math.max(0, d0 - o.rHead) / o.v);
+          const lead = t - (turn / o.turnRate + Math.max(0, d0 - o.rHead) / o.vReach);
           if (lead > 0) risk += Math.min(1, lead / P.interceptSec) * P.interceptW * P.dt;
         }
         if (x < o.minX || x > o.maxX || y < o.minY || y > o.maxY) {
@@ -1304,19 +1598,19 @@
         const f2 = pointSegDist2(x, y, o.x0, o.y0, hx, hy);
         if (f2 < d2) d2 = f2;
         const deep = inside !== null && inside[j] === 1;
-        if (d2 < (deep ? o.rHit2 : o.rBody2)) return { hitT: t, risk };
+        if (d2 < (deep ? o.rHit2 : o.rBody2)) return scoring ? { hitT: t, risk } : { hitT, risk, deadT: t };
         const dHead = Math.hypot(x - hx, y - hy);
-        if (dHead < (deep ? o.rHeadHit : o.rHead)) return { hitT: t, risk };
+        if (dHead < (deep ? o.rHeadHit : o.rHead)) return scoring ? { hitT: t, risk } : { hitT, risk, deadT: t };
         const dBody = Math.sqrt(d2);
         if (deep) {
           const depth = Math.max(0, o.rBody - dBody) + Math.max(0, o.rHead - dHead);
           if (depth === 0) inside[j] = 0;
-          else risk += (depth / P.pad) * 2 * P.bodyRiskW * P.dt;
+          else if (scoring) risk += (depth / P.pad) * 2 * P.bodyRiskW * P.dt;
         }
-        if (dBody < o.rSoft) risk += ((o.rSoft - dBody) / (o.rSoft - o.rBody)) * P.bodyRiskW * P.dt;
+        if (scoring && dBody < o.rSoft) risk += ((o.rSoft - dBody) / (o.rSoft - o.rBody)) * P.bodyRiskW * P.dt;
       }
     }
-    return { hitT: Infinity, risk };
+    return hitT === Infinity ? { hitT, risk } : { hitT, risk, marginOnly: true };
   }
 
   // Which margins the head already starts inside (see scoreTrajectory).
@@ -1338,6 +1632,43 @@
     }
     const gap0 = half0 - Math.max(Math.abs(me.x), Math.abs(me.y)) - P.myRadius;
     return { borderHit: gap0 < P.borderHard ? Math.min(0, gap0 - 2) : P.borderHard, inside };
+  }
+
+  // Farthest a simulated path (simulateHead) gets from the head within the horizon.
+  function pathReach(P, prevSpeed, blindCmds) {
+    let v = Math.max(P.boostSpeed, P.baseSpeed, prevSpeed);
+    if (blindCmds) for (let i = 1; i < blindCmds.length; i += 2) if (blindCmds[i] > v) v = blindCmds[i];
+    return v * P.steps * P.dt + 1;
+  }
+
+  // The obstacles that can change a path's score when every path stays within
+  // `reach` of (x, y): those whose box (body, head run and pad) lies within it,
+  // and those whose head can reach such a path in the horizon (scoreTrajectory's
+  // interception test). The planner's cost per path then follows the snakes
+  // near us, not every snake the server sends.
+  function obstaclesInReach(obs, x, y, reach, P) {
+    const T = P.steps * P.dt;
+    const out = [];
+    for (const o of obs) {
+      const dx = Math.max(o.minX - x, 0, x - o.maxX), dy = Math.max(o.minY - y, 0, y - o.maxY);
+      const rI = reach + o.vReach * T + o.rHead;
+      if (dx * dx + dy * dy <= reach * reach || (o.vReach > 0 && dist2(x, y, o.hx, o.hy) <= rI * rI)) out.push(o);
+    }
+    return out;
+  }
+
+  // The `max` obstacles with heads nearest (x, y); all of them when there are no more.
+  function nearestObstacles(obs, x, y, max) {
+    if (obs.length <= max) return obs;
+    const d = obs.map((o) => [dist2(x, y, o.hx, o.hy), o]);
+    d.sort((a, b) => a[0] - b[0]);
+    return d.slice(0, max).map((e) => e[1]);
+  }
+
+  function foodsInReach(foods, x, y, r) {
+    const out = [];
+    for (const f of foods) if (Math.abs(f.x - x) <= r && Math.abs(f.y - y) <= r) out.push(f);
+    return out;
   }
 
   // Food value the head would pass over (pickup radius eatR).
@@ -1388,7 +1719,10 @@
   function rivalEta(obs, tx, ty, P) {
     let best = Infinity;
     for (const o of obs) {
-      const t = etaTo(o.hx, o.hy, o.angle, tx, ty, Math.max(o.v, P.baseSpeed), o.turnRate);
+      const v = Math.max(o.v, P.baseSpeed);
+      const dx = tx - o.hx, dy = ty - o.hy;
+      if (dx * dx + dy * dy > best * best * v * v * (1 + 1e-9)) continue; // etaTo ≥ distance / speed
+      const t = etaTo(o.hx, o.hy, o.angle, tx, ty, v, o.turnRate);
       if (t < best) best = t;
     }
     return best;
@@ -1436,15 +1770,143 @@
   }
 
   // A spawn escape (S.escape) lasts while the head is less than escapeDoneGap
-  // inside the border and the life is younger than escapeMaxSec; once over, it
-  // stays over for that life.
-  function escapeContinues(gap, sinceSpawnSec, C) {
-    return gap < C.escapeDoneGap && sinceSpawnSec < C.escapeMaxSec;
+  // (in an arena too small for that, 0.6 × half) inside the border and the life
+  // is younger than escapeMaxSec; once over, it stays over for that life.
+  function escapeContinues(gap, sinceSpawnSec, C, half = Infinity) {
+    return gap < Math.min(C.escapeDoneGap, 0.6 * half) && sinceSpawnSec < C.escapeMaxSec;
+  }
+
+  // Collect (cash-out) state. phase: none → pending (cashout sent) → countdown
+  // (cashout_response success) → window (cashout_window_open) → success
+  // (cashout_success for our snake). A failed response, cashout_cancelled,
+  // cashout_expired, a death or a new life return to none.
+  function newCollectState() {
+    return { phase: 'none', since: 0, retryAt: 0, attempts: 0, wins: 0, cancels: 0, expires: 0, failures: 0, lost: 0, lastReason: '', amount: 0 };
+  }
+  const COLLECT_PENDING_TIMEOUT_MS = 3000;
+  const COLLECT_RETRY_MS = 3000;
+  function collectReduce(c, ev, nowMs) {
+    switch (ev.type) {
+      case 'request':
+        return c.phase === 'none' ? { ...c, phase: 'pending', since: nowMs, attempts: c.attempts + 1 } : c;
+      case 'response':
+        if (ev.success) return c.phase === 'pending' || c.phase === 'none' ? { ...c, phase: 'countdown', since: nowMs } : c;
+        return { ...c, phase: 'none', since: nowMs, failures: c.failures + 1, lastReason: String(ev.reason || 'refused'), retryAt: nowMs + COLLECT_RETRY_MS };
+      case 'window':
+        return c.phase === 'success' ? c : { ...c, phase: 'window', since: nowMs };
+      case 'cancelled':
+        return { ...c, phase: 'none', since: nowMs, cancels: c.cancels + 1, lastReason: String(ev.reason || 'cancelled'), retryAt: nowMs + COLLECT_RETRY_MS };
+      case 'expired':
+        return { ...c, phase: 'none', since: nowMs, expires: c.expires + 1, lastReason: 'expired', retryAt: nowMs + COLLECT_RETRY_MS };
+      case 'success':
+        return { ...c, phase: 'success', since: nowMs, wins: c.wins + 1, amount: Number(ev.amount) || 0 };
+      case 'death':
+        if (c.phase === 'success') return c;
+        return { ...c, phase: 'none', since: nowMs, lost: c.lost + (c.phase === 'none' ? 0 : 1) };
+      case 'newLife':
+        return { ...c, phase: 'none', since: nowMs, retryAt: 0 };
+      case 'tick':
+        return c.phase === 'pending' && nowMs - c.since > COLLECT_PENDING_TIMEOUT_MS
+          ? { ...c, phase: 'none', since: nowMs, retryAt: nowMs + COLLECT_RETRY_MS } : c;
+      default:
+        return c;
+    }
+  }
+
+  function shouldRequestCollect(c, food, minFood, nowMs, C) {
+    return !!C.collectEnabled && c.phase === 'none' && nowMs >= c.retryAt && food >= minFood + C.collectMarginFood;
+  }
+
+  // Planner mode while collecting: 'countdown', 'stage' (the last
+  // collectStageLead seconds of the countdown) or 'window'; null otherwise.
+  // edgeGap and speed (u, u/s), when given, size the stage to the wall's distance.
+  function collectPlanMode(c, nowMs, C, edgeGap = 0, speed = 0) {
+    if (c.phase === 'window') return 'window';
+    if (c.phase === 'pending') return 'countdown';
+    if (c.phase !== 'countdown') return null;
+    const left = C.collectCountdownSec - (nowMs - c.since) / 1000;
+    return left <= collectStageLead(edgeGap, speed, C) ? 'stage' : 'countdown';
+  }
+
+  // The stage starts collectStageLeadSec before the window, or early enough to
+  // cruise to within collectReachSec of the wall first, with a quarter spare.
+  // Live arenas (half ≤ 1365.4) need at most 2.3 s, so there it is always 10 s.
+  function collectStageLead(edgeGap, speed, C) {
+    if (!(speed > 0)) return C.collectStageLeadSec;
+    return Math.max(C.collectStageLeadSec, (1.25 * (edgeGap - C.collectReachSec * speed)) / speed);
+  }
+
+  // Seconds left in the collect's countdown or window; null with no collect.
+  function collectLeftSec(c, nowMs, C) {
+    const since = (nowMs - c.since) / 1000;
+    if (c.phase === 'window') return C.collectWindowSec - since;
+    if (c.phase === 'countdown') return C.collectCountdownSec - since;
+    if (c.phase === 'pending') return C.collectCountdownSec;
+    return null;
+  }
+
+  // Cruise would come too late, with a fifth spare for turns and dodges: in the
+  // window, to the wall; in the stage, to within collectReachSec of it by the
+  // time the window opens.
+  function collectNeedsBoost(mode, edgeGap, leftSec, speed, C) {
+    if (!(speed > 0) || leftSec == null) return false;
+    if (mode === 'window') return edgeGap > 0.8 * Math.max(0, leftSec) * speed;
+    if (mode === 'stage') return edgeGap - C.collectReachSec * speed > 0.8 * Math.max(0, leftSec) * speed;
+    return false;
+  }
+
+  // Point on the wall nearest to (x, y), `inset` inside the square border
+  // (negative: beyond it).
+  function nearestEdgePoint(x, y, half, inset) {
+    const c = half - inset, lim = Math.abs(c);
+    if (Math.abs(x) >= Math.abs(y)) return { x: (x < 0 ? -1 : 1) * c, y: clamp(y, -lim, lim) };
+    return { x: clamp(x, -lim, lim), y: (y < 0 ? -1 : 1) * c };
+  }
+
+  // Countdown goal: of the points calmDist away in 12 fixed directions (at least
+  // borderSoft inside the wall), the one enemy heads reach latest relative to
+  // us, capped at calmCapSec, plus body clearance (up to 2 for 400 u).
+  // A direction next to the previous calm goal's keeps a bonus (no dithering).
+  function calmGoal(me, obs, P, prev) {
+    const prevA = prev && prev.kind === 'calm' ? Math.atan2(prev.y - me.y, prev.x - me.x) : null;
+    let best = null, bestS = -Infinity;
+    for (let k = 0; k < 12; k++) {
+      const a = (k / 12) * TWO_PI - Math.PI;
+      const x = me.x + Math.cos(a) * P.calmDist, y = me.y + Math.sin(a) * P.calmDist;
+      if (P.half0 - Math.max(Math.abs(x), Math.abs(y)) < P.borderSoft) continue;
+      const myEta = etaTo(me.x, me.y, me.angle, x, y, P.baseSpeed, P.turnCruise);
+      const rival = rivalEta(obs, x, y, P);
+      let body2 = 160000; // the clearance term is capped at 400 u
+      for (const o of obs) {
+        const bx = Math.max(o.minX - x, 0, x - o.maxX), by = Math.max(o.minY - y, 0, y - o.maxY);
+        if (bx * bx + by * by >= body2) continue;
+        const b = o.body;
+        for (let i = 0; i + 3 < b.length; i += 2) {
+          const d2 = pointSegDist2(x, y, b[i], b[i + 1], b[i + 2], b[i + 3]);
+          if (d2 < body2) body2 = d2;
+        }
+      }
+      let s = Math.min(rival - myEta, P.calmCapSec) + Math.min(Math.sqrt(body2), 400) / 200;
+      if (prevA !== null && Math.abs(normAngle(a - prevA)) < Math.PI / 12 + 1e-9) s += P.calmStick;
+      if (s > bestS) { bestS = s; best = { x, y, eta: myEta }; }
+    }
+    if (!best) return { kind: 'calm', x: 0, y: 0, value: 0, eta: Math.hypot(me.x, me.y) / P.baseSpeed, util: 0, wantBoost: false };
+    return { kind: 'calm', x: best.x, y: best.y, value: 0, eta: best.eta, util: 0, wantBoost: false };
   }
 
   function chooseGoal(S, obs, P) {
     const me = S.me;
     const vB = P.baseSpeed, vX = P.boostSpeed;
+    // Collect: the exit window ends the round at any wall (goal beyond the
+    // border); late in the countdown, close in on the nearest wall only when
+    // it is out of reach. Otherwise the countdown looks for open space.
+    const edgeGap = P.half0 - Math.max(Math.abs(me.x), Math.abs(me.y));
+    if (S.collect === 'window' || (S.collect === 'stage' && edgeGap > P.stageReach)) {
+      const exit = S.collect === 'window';
+      const p = nearestEdgePoint(me.x, me.y, P.half0, exit ? -P.exitOvershoot : 0.8 * P.stageReach);
+      return { kind: exit ? 'exit' : 'stage', x: p.x, y: p.y, value: 0, eta: Math.hypot(p.x - me.x, p.y - me.y) / vB, util: 0, wantBoost: (exit && P.exitBoost) || !!S.collectFar };
+    }
+    if (S.collect && P.calm) return calmGoal(me, obs, P, S.prevGoal);
     // Food, remains and cut-offs wait: on the spawn ring they pulled the head back
     // to the wall. Pellets on the way still count (foodAlong in planMove).
     if (S.escape) return { kind: 'escape', x: 0, y: 0, value: 0, eta: Math.hypot(me.x, me.y) / vB, util: 0, wantBoost: false };
@@ -1470,7 +1932,7 @@
       goals.push({ kind, x: c.x, y: c.y, value: c.value, eta: r.eta, util: util * P.foodW, wantBoost: r.wantBoost });
     }
     const g = S.golden;
-    if (g && (g.phase === 'loose' || g.phase === 'announced')) {
+    if (g && !S.collect && (g.phase === 'loose' || g.phase === 'announced')) {
       const r = race(g.x, g.y, P.goldenValue);
       const util = (P.goldenValue * r.win) / (r.eta + 0.6) * (g.phase === 'announced' ? 0.6 : 1);
       goals.push({ kind: 'golden', x: g.x, y: g.y, value: P.goldenValue, eta: r.eta, util, wantBoost: r.wantBoost });
@@ -1509,12 +1971,12 @@
   }
 
   // S: { me, myLen, enemies, foods, halves, prevCmd, prevBoost, prevGoal,
-  //      golden, boostAllowed, escapeBoostAllowed, escape }.
+  //      golden, boostAllowed, escapeBoostAllowed, escape, collect, collectFar }.
   function planMove(S, P) {
     const me = S.me;
     const obs = [];
     for (const e of S.enemies) obs.push(buildObstacle(e, me.headRadius, P));
-    const goal = chooseGoal(S, obs, P);
+    const goal = chooseGoal(S, nearestObstacles(obs, me.x, me.y, P.goalObstacleMax), P);
     const prevCmd = S.prevCmd == null ? me.angle : S.prevCmd;
     const prevSpeed = S.prevBoost ? P.boostSpeed : P.baseSpeed;
     const headings = [];
@@ -1524,23 +1986,65 @@
     const d0 = Math.hypot(goal.x - me.x, goal.y - me.y);
     const H = P.steps * P.dt;
     const eatR = me.headRadius + P.foodEatR;
-    const start = startMargins(me, obs, S.halves[0], P);
-    const progressW = goal.kind === 'escape' ? P.escapeProgressW : P.progressW;
+    const reach = pathReach(P, prevSpeed, S.blindCmds);
+    const near = obstaclesInReach(obs, me.x, me.y, reach, P);
+    const foods = foodsInReach(S.foods, me.x, me.y, reach + eatR);
+    const start = startMargins(me, near, S.halves[0], P);
+    const progressW = goal.kind === 'escape' ? P.escapeProgressW : goal.kind === 'exit' ? P.exitProgressW : P.progressW;
+    const n = P.steps;
+    const recoverHalf = S.recoverHalf == null ? S.halves[n - 1] : S.recoverHalf;
+    // Mid-turn (the current command more than reverseMinTurn to one side of
+    // the heading it meets), a command as far to the other side reverses the
+    // turn and wastes the part already made (corner replays: left and right
+    // U-turns alternated for 1.5 s while the eating along each swung their
+    // scores, and the head ran on into the corner).
+    const aB = blindHeading(me.angle, prevCmd, prevSpeed, P, S.blindCmds);
+    const dCur = normAngle(prevCmd - aB);
+    const turning = Math.abs(dCur) > P.reverseMinTurn ? Math.sign(dCur) : 0;
     const evalMove = (a, boost) => {
       simulateHead(me.x, me.y, me.angle, prevCmd, prevSpeed, a, boost ? P.boostSpeed : P.baseSpeed, P, traj, S.blindCmds);
-      const sc = scoreTrajectory(traj, obs, S.halves, P, start);
+      const sc = scoreTrajectory(traj, near, S.halves, P, start);
       let dMin = d0;
       for (let i = 0; i < P.steps; i++) {
         const d = Math.hypot(traj[2 * i] - goal.x, traj[2 * i + 1] - goal.y);
         if (d < dMin) dMin = d;
       }
       const progress = (d0 - dMin) / (P.baseSpeed * H);
-      const eaten = foodAlong(traj, S.foods, eatR, P);
+      const eaten = foodAlong(traj, foods, eatR, P);
       let score = progressW * progress + P.foodAlongW * eaten - P.riskW * sc.risk
         - (P.steadyW * Math.abs(normAngle(a - prevCmd))) / Math.PI
         - (boost ? P.boostCostW : 0);
+      if (turning !== 0) {
+        const d = normAngle(a - aB);
+        if (Math.abs(d) > P.reverseMinTurn && Math.sign(d) !== turning) score -= P.reverseW;
+      }
       if (sc.hitT !== Infinity) score -= P.hitPenalty * (2 - sc.hitT / H);
-      return { a, boost, score, hitT: sc.hitT, risk: sc.risk, eaten };
+      // Past the margin, a path that runs on into real contact, or ends where
+      // no half circle keeps the head centre off the wall, ranks below one that
+      // does not (live corner death: every path hit within the horizon, and the
+      // latest hit was a margin crossing on the diagonal into the corner, 0.8 s
+      // before the centre would reach it; a hard turn 2.2 s out survived).
+      if (sc.deadT !== undefined) score -= P.hitPenalty * (2 - sc.deadT / H);
+      else if (sc.marginOnly) {
+        const ex = traj[2 * n - 2], ey = traj[2 * n - 1];
+        const ea = Math.atan2(ey - traj[2 * n - 3], ex - traj[2 * n - 4]);
+        if (recoveryGap(ex, ey, ea, recoverHalf, P) + P.myRadius < P.wallKillGap) score -= P.hitPenalty;
+      }
+      if (sc.exitT !== undefined) score += P.exitBonus * (2 - sc.exitT / H);
+      else if (P.stallW > 0) score -= P.stallW * stallBorderExcess(traj, n, boost ? P.boostSpeed : P.baseSpeed, S.halves[n - 1], P) / 200;
+      // A clear horizon that ends with no way out costs in proportion to the
+      // room missing, up to a hit's cost (continuous: a step here made the
+      // planner flip between turning left and right by a corner), and the
+      // food along it is not credited (corner replays: a dense remains trail
+      // was worth more than a 2 u trap, which deepened until every path hit).
+      let trap = 0;
+      if (P.recovery && !P.borderExit && sc.hitT === Infinity) {
+        const ex = traj[2 * n - 2], ey = traj[2 * n - 1];
+        const ea = Math.atan2(ey - traj[2 * n - 3], ex - traj[2 * n - 4]);
+        trap = Math.max(0, P.borderHard - recoveryGap(ex, ey, ea, recoverHalf, P));
+        if (trap > 0) score -= P.hitPenalty * Math.min(1, trap / P.trapFullU) + P.foodAlongW * eaten;
+      }
+      return { a, boost, score, hitT: sc.hitT, risk: sc.risk, eaten, exitT: sc.exitT, trap };
     };
     const iCurrent = P.headings + 1; // prevCmd's slot in `headings`
     let best = null, current = null;
@@ -1562,8 +2066,51 @@
     if (current && best !== current && best.score < current.score + P.switchMargin) best = current;
     return {
       heading: normAngle(best.a), boost: best.boost, goal, hitT: best.hitT, risk: best.risk,
-      eaten: best.eaten, unsafe: best.hitT !== Infinity, horizon: H, obstacles: obs.length,
+      eaten: best.eaten, unsafe: best.hitT !== Infinity, horizon: H, obstacles: obs.length, nearObstacles: near.length, exitT: best.exitT, trap: best.trap,
     };
+  }
+
+  // How far (u, capped at 200) a command held unchanged past the planning
+  // horizon for P.stallSec would carry the head inside the hard border margin.
+  // traj ends at the horizon; its last step gives the heading held from there.
+  function stallBorderExcess(traj, steps, speed, halfEnd, P) {
+    if (steps < 2) return 0;
+    const x = traj[2 * steps - 2], y = traj[2 * steps - 1];
+    const a = Math.atan2(y - traj[2 * steps - 3], x - traj[2 * steps - 4]);
+    const d = speed * P.stallSec;
+    const xs = x + Math.cos(a) * d, ys = y + Math.sin(a) * d;
+    const gap = halfEnd - Math.max(Math.abs(xs), Math.abs(ys)) - P.myRadius;
+    return clamp(P.borderHard - gap, 0, 200);
+  }
+
+  // Smallest wall gap (head edge to the border, `half`) along the better of the
+  // two half circles at the cruise turn limit and base speed from the head at
+  // (x, y) heading a. A half circle reverses the heading, so a path that keeps
+  // the gap at P.borderHard ends heading away from every wall it was nearing.
+  // Below P.borderHard every way out of that state runs into the wall, however
+  // clear the planning horizon was (live: a 3.6k-food snake held a straight path
+  // into a corner until every path hit; the way out of a corner needs ~1.7
+  // turning radii of room on one wall). When even the outermost point of a
+  // half circle (2 turning radii) stays clear, returns that lower bound.
+  function recoveryGap(x, y, a, half, P) {
+    const R = P.baseSpeed / P.turnCruise;
+    const gap0 = half - Math.max(Math.abs(x), Math.abs(y)) - P.myRadius;
+    if (gap0 - 2 * R > P.borderHard) return gap0 - 2 * R;
+    const dA = P.turnCruise * P.dt, step = P.baseSpeed * P.dt;
+    const n = Math.ceil(Math.PI / dA);
+    let best = -Infinity;
+    for (let s = -1; s <= 1; s += 2) {
+      let px = x, py = y, pa = a, worst = gap0;
+      for (let i = 0; i < n && worst > best; i++) {
+        pa += s * dA;
+        px += Math.cos(pa) * step;
+        py += Math.sin(pa) * step;
+        const g = half - Math.max(Math.abs(px), Math.abs(py)) - P.myRadius;
+        if (g < worst) worst = g;
+      }
+      if (worst > best) best = worst;
+    }
+    return best;
   }
 
   // ===================== Black box ========================================
@@ -1572,7 +2119,7 @@
   const traceRing = [];
   const deathTraces = [];
   function recordTrace(nowMs, me, enemies, plan) {
-    const near = [];
+    const near = []; // the 4 nearest, by the nearer of head and body: [key, row]
     for (const e of enemies) {
       const body = bodyPolyline(e);
       let b2 = Infinity;
@@ -1581,16 +2128,22 @@
         if (d < b2) b2 = d;
       }
       const dh = Math.hypot(e.x - me.x, e.y - me.y);
-      near.push([e.name || e.id, Math.round(e.x), Math.round(e.y), +e.angle.toFixed(2), Math.round(dh),
-        Number.isFinite(b2) ? Math.round(Math.sqrt(b2)) : null, e.isBoosting ? 1 : 0, e.foodHeld, +(e.baseRadius || 0).toFixed(1)]);
+      const db = Number.isFinite(b2) ? Math.round(Math.sqrt(b2)) : null;
+      const key = Math.min(Math.round(dh), db ?? Infinity);
+      if (near.length === 4 && key >= near[3][0]) continue;
+      const row = [e.name || e.id, Math.round(e.x), Math.round(e.y), +e.angle.toFixed(2), Math.round(dh),
+        db, e.isBoosting ? 1 : 0, e.foodHeld, +(e.baseRadius || 0).toFixed(1)];
+      let i = near.length;
+      while (i > 0 && near[i - 1][0] > key) i--;
+      near.splice(i, 0, [key, row]);
+      if (near.length > 4) near.pop();
     }
-    near.sort((a, b) => Math.min(a[4], a[5] ?? Infinity) - Math.min(b[4], b[5] ?? Infinity));
     traceRing.push({
       t: nowMs, x: Math.round(me.x), y: Math.round(me.y), a: +me.angle.toFixed(2), r: +me.headRadius.toFixed(1),
       cmd: +plan.heading.toFixed(2), b: plan.boost ? 1 : 0, m: state.mode,
       g: plan.goal.kind + (plan.goal.targetName ? ':' + plan.goal.targetName : ''),
       s: plan.hitT === Infinity ? null : +plan.hitT.toFixed(2), risk: +plan.risk.toFixed(2), st: +(state.staleSec || 0).toFixed(2),
-      e: near.slice(0, 4),
+      e: near.map((n) => n[1]),
     });
     if (traceRing.length > TRACE_TICKS) traceRing.shift();
   }
@@ -1602,29 +2155,47 @@
   // ===================== Decision (live) ==================================
   // staleSec: how long our own position has gone without an update beyond one
   // server tick; the server kept executing our commands meanwhile.
-  function plannerParams(me, rttMs, leader, half0, staleSec = 0) {
+  // collect: collectPlanMode() ('countdown' | 'stage' | 'window') or null.
+  function plannerParams(me, rttMs, leader, half0, staleSec = 0, collect = null) {
     const rtt = Number.isFinite(rttMs) && rttMs > 0 ? rttMs / 1000 : 0.2;
     const dt = CFG.stepSec;
     // Live: our observed heading follows the command sent RTT + ~0.1 s earlier
     // (bot view 600–700 ms, wire 600–800 ms, at RTT 536–621 ms).
     const blind = clamp(rtt + 0.1, 0.15, 1.0) + clamp(staleSec, 0, 1);
     const viewLag = clamp(rtt / 2 + 0.1, 0.1, 0.6);
+    const collecting = !!collect;
+    const exit = collect === 'window';
     return {
       dt, blind, viewLag, steps: Math.ceil((blind + CFG.horizonSec) / dt),
       baseSpeed: World.baseSpeed, boostSpeed: World.boostSpeed,
       turnCruise: maxTurnRate(me.baseRadius, false, true), turnBoost: maxTurnRate(me.baseRadius, true, true),
-      myRadius: me.headRadius, pad: CFG.safetyPad + (leader ? CFG.leaderPadExtra : 0),
+      myRadius: me.headRadius,
+      pad: CFG.safetyPad + (leader ? CFG.leaderPadExtra : 0) + (collecting ? CFG.collectPadExtra : 0),
       bodySoft: CFG.bodySoft, interceptW: CFG.interceptW, interceptSec: CFG.interceptSec,
       switchMargin: CFG.switchMargin, goalStickiness: 1.5,
-      borderSoft: CFG.borderSoft, borderHard: CFG.borderHard, half0,
+      borderSoft: Math.min(CFG.borderSoft, 0.4 * half0), borderHard: CFG.borderHard, half0,
+      borderExit: exit, exitOvershoot: 120, exitBonus: 6, exitProgressW: 2, stageReach: CFG.collectReachSec * World.baseSpeed,
+      calm: !!CFG.collectCalm, calmDist: clamp(half0 - Math.min(CFG.borderSoft, 0.4 * half0), 100, 500), calmCapSec: 4, calmStick: 0.5, exitBoost: !!CFG.collectExitBoost,
+      stallSec: CFG.stallSec, stallW: exit ? 0 : CFG.stallW, recovery: !!CFG.wallRecovery, trapFullU: CFG.trapFullU,
+      wallTier: !!CFG.wallDeathTier, wallKillGap: CFG.wallKillGap, interceptBoost: !!CFG.interceptBoost,
+      reverseW: CFG.turnReverseW, reverseMinTurn: 0.3,
       headings: CFG.headings,
-      foodRange: CFG.foodRange, clusterCell: 80, foodEatR: 12, boostMinValue: CFG.boostMinValue,
-      aggression: CFG.aggression * (leader ? CFG.leaderAggressionMul : 1),
+      foodRange: CFG.foodRange, goalObstacleMax: CFG.goalObstacleMax, clusterCell: 80, foodEatR: 12, boostMinValue: CFG.boostMinValue,
+      aggression: collecting ? 0 : CFG.aggression * (leader ? CFG.leaderAggressionMul : 1),
       cutSafetySec: CFG.cutSafetySec, huntRange: 520, cutValueK: 0.35,
       goldenValue: CFG.goldenBallValue, minGoalUtil: 0.2,
-      foodW: 1, progressW: 1, escapeProgressW: CFG.escapeProgressW, foodAlongW: 0.06, riskW: leader ? 1.4 : 1, steadyW: 0.25,
+      foodW: 1, progressW: 1, escapeProgressW: CFG.escapeProgressW, foodAlongW: 0.06,
+      riskW: (leader ? 1.4 : 1) * (collecting ? CFG.collectRiskMul : 1), steadyW: CFG.steadyW,
       boostCostW: 0.15, hitPenalty: 20, bodyRiskW: 2, borderRiskW: 1.5,
     };
+  }
+
+  // A view of a snake with its head where the server has it (exact track),
+  // for planning; the client's map entry itself is left as the client wrote it.
+  // Returns null when the track is missing, unanchored or older than maxAgeMs.
+  function exactView(s, t, nowMs, maxAgeMs) {
+    if (!t || !t.anchored || nowMs - t.at > maxAgeMs) return null;
+    return { ...s, x: t.x, y: t.y, angle: t.a, isBoosting: t.boost, exact: true };
   }
 
   function readRttMs() {
@@ -1658,7 +2229,7 @@
       state.escaping = state.spawnGap < CFG.escapeStartGap;
     }
     const gapNow = half - Math.max(Math.abs(me.x), Math.abs(me.y));
-    if (state.escaping && !escapeContinues(gapNow, (nowMs - state.lifeStartAt) / 1000, CFG)) state.escaping = false;
+    if (state.escaping && !escapeContinues(gapNow, (nowMs - state.lifeStartAt) / 1000, CFG, half)) state.escaping = false;
 
     const lobby = lobbyFoodRank(me);
     state.foodRank = lobby.rank;
@@ -1671,34 +2242,62 @@
     // Positions older than one server tick (live: 400–1000 ms receive gaps are
     // routine at ~600 ms RTT). Enemies are dead-reckoned along their heading;
     // for us the blind window grows and replays the commands we sent meanwhile.
+    // With exact tracks, a snake's age is the age of the last 'T' frame that
+    // listed it, and its head is the server's.
     const tickSec = 1 / (World.tickRate || 20);
     const staleOf = (s) => clamp((nowMs - s.movedAt) / 1000 - tickSec, 0, 1);
+    const trackAge = (t) => clamp((nowMs - t.at) / 1000 - tickSec, 0, 1);
+    const viewOf = (s) => {
+      const t = CFG.exactTracks ? World.tracks.get(s.id) : null;
+      const v = exactView(s, t, nowMs, 1000);
+      if (v) { v.staleSec = trackAge(t); return v; }
+      s.staleSec = staleOf(s);
+      return s;
+    };
     const enemies = [];
     for (const [id, s] of EntityList) {
       noteMotion(s, nowMs);
       if (id === me.id) continue;
-      s.staleSec = staleOf(s);
-      enemies.push(s);
+      enemies.push(viewOf(s));
     }
-    state.staleSec = staleOf(me);
+    const meV = viewOf(me);
+    state.staleSec = meV.staleSec;
+    state.exact = !!meV.exact;
+
+    // Collect: request at the threshold, then plan by phase.
+    World.collect = collectReduce(World.collect, { type: 'tick' }, nowMs);
+    if (shouldRequestCollect(World.collect, me.foodHeld, World.cashoutMinFood, nowMs, CFG) && requestCollect()) {
+      World.collect = collectReduce(World.collect, { type: 'request' }, nowMs);
+    }
+    const collect = collectPlanMode(World.collect, nowMs, CFG, gapNow, World.baseSpeed);
+    const collectFar = collectNeedsBoost(collect, gapNow, collectLeftSec(World.collect, nowMs, CFG), World.baseSpeed, CFG);
 
     const rtt = readRttMs();
     state.rttMs = rtt === null ? null : Math.round(rtt);
-    const P = plannerParams(me, rtt, state.isLeader, half, state.staleSec);
+    const P = plannerParams(meV, rtt, state.isLeader, half, state.staleSec, collect);
     const halves = new Float64Array(P.steps);
     const b = World.border;
     for (let i = 0; i < P.steps; i++) {
       halves[i] = b.active ? projectBorderHalf(b, (nowMs - b.at) / 1000 + (i + 1) * P.dt) : World.halfSize;
     }
+    // The border as it will be when a half circle begun at the horizon ends.
+    const recoverHalf = b.active
+      ? Math.min(halves[P.steps - 1], projectBorderHalf(b, (nowMs - b.at) / 1000 + P.steps * P.dt + Math.PI / P.turnCruise))
+      : World.halfSize;
     const hist = state.cmdHistory;
     while (hist.length && nowMs - hist[0].t > 3000) hist.shift();
+    let nearHead = Infinity;
+    for (const e of enemies) nearHead = Math.min(nearHead, Math.hypot(e.x - meV.x, e.y - meV.y));
+    state.nearHead = nearHead;
     const boostReady = CFG.boostEnabled && me.foodHeld >= CFG.boostMinFood && nowMs - World.boostDeniedAt > 3000;
     const plan = planMove({
-      me, myLen: polylineLength(bodyPolyline(me)), enemies, foods: [...FoodList.values()], halves,
+      me: meV, myLen: polylineLength(bodyPolyline(me)), enemies, foods: [...FoodList.values()], halves, recoverHalf,
       prevCmd: state.cmdHeading, prevBoost: state.cmdBoost, prevGoal: state.goal, golden: World.golden,
-      blindCmds: blindCommands(hist, nowMs, P, me.angle, !!me.isBoosting),
-      boostAllowed: boostReady && state.boostDuty < CFG.boostDuty, escapeBoostAllowed: boostReady,
-      escape: state.escaping,
+      blindCmds: blindCommands(hist, nowMs, P, meV.angle, !!meV.isBoosting),
+      boostAllowed: boostReady && state.boostDuty < CFG.boostDuty && (!collect || collectFar || (collect === 'window' && CFG.collectExitBoost))
+        && nearHead > CFG.boostClearance,
+      escapeBoostAllowed: boostReady,
+      escape: state.escaping, collect, collectFar,
     }, P);
 
     hist.push({ t: nowMs, a: plan.heading, boost: plan.boost });
@@ -1709,14 +2308,15 @@
     state.goal = plan.goal;
     state.safeT = plan.hitT === Infinity ? plan.horizon : plan.hitT;
     state.risk = plan.risk;
+    state.trap = Math.round(plan.trap || 0);
     state.mode = plan.unsafe ? 'evade' : plan.goal.kind;
     state.planMs = +(perfNow() - t0).toFixed(2);
     state.lastAlive = {
       at: nowMs, food: me.foodHeld, lbRank: state.lbRank, foodRank: lobby.rank, lobbySize: lobby.total,
-      edgeGap: Math.round(half - Math.max(Math.abs(me.x), Math.abs(me.y))), mode: state.mode,
-      goal: plan.goal.kind, safeT: +state.safeT.toFixed(2), snakes: EntityList.size,
+      edgeGap: Math.round(half - Math.max(Math.abs(meV.x), Math.abs(meV.y))), mode: state.mode,
+      goal: plan.goal.kind, safeT: +state.safeT.toFixed(2), snakes: EntityList.size, collect: World.collect.phase,
     };
-    recordTrace(nowMs, me, enemies, plan);
+    recordTrace(nowMs, meV, enemies, plan);
     return { dx: Math.cos(plan.heading), dy: Math.sin(plan.heading), boost: plan.boost, mode: state.mode };
   }
 
@@ -1772,13 +2372,29 @@
     const goalLine = g
       ? `${g.kind}${g.value ? ` v=${Math.round(g.value)}` : ''}${Number.isFinite(g.eta) ? `  eta ${g.eta.toFixed(1)}s` : ''}`
       : '—';
+    const c = s.collect;
+    const collectLine = c.phase === 'none'
+      ? `collect at ${World.cashoutMinFood + CFG.collectMarginFood}  wins ${c.wins}`
+      : `COLLECT ${c.phase}${c.leftSec != null ? ` ${c.leftSec.toFixed(0)}s` : ''}  wins ${c.wins}`;
     el.textContent = [
       `ViperBot v${BOT_VERSION} ${on}  ·  ${s.mode}${state.cmdBoost ? '  BOOST' : ''}`,
       `food ${s.myFood ?? 0} (peak ${state.peakFood})  lb #${state.lbRank ?? '—'}  kills ${state.kills}`,
       `goal ${goalLine}`,
+      collectLine,
       `safe ${state.safeT.toFixed(1)}s  risk ${state.risk.toFixed(2)}  rtt ${state.rttMs ?? '—'}  plan ${state.planMs}ms`,
-      `arena ${s.arenaHalf ?? '—'}  gap ${s.edgeGap ?? '—'}  snakes ${s.snakes}  pellets ${s.foods}`,
+      `arena ${s.arenaHalf ?? '—'}  gap ${s.edgeGap ?? '—'}  snakes ${s.snakes}  pellets ${s.foods}${s.exact ? '  exact' : ''}`,
     ].join('\n');
+  }
+
+  // Collect phase with the seconds left in it (countdown/window by the client's
+  // stated 30 s / 15 s).
+  function collectStatus(nowMs) {
+    const c = World.collect;
+    const el = (nowMs - c.since) / 1000;
+    const leftSec = c.phase === 'countdown' ? Math.max(0, CFG.collectCountdownSec - el)
+      : c.phase === 'window' ? Math.max(0, CFG.collectWindowSec - el) : null;
+    return { phase: c.phase, leftSec, wins: c.wins, attempts: c.attempts, cancels: c.cancels, expires: c.expires,
+      failures: c.failures, lost: c.lost, lastReason: c.lastReason, minFood: World.cashoutMinFood };
   }
 
   // ===================== Death / requeue ==================================
@@ -1827,6 +2443,7 @@
       safeT: la.safeT ?? null,
       snakes: la.snakes ?? null,
       rttMs: state.rttMs,
+      collect: la.collect || World.collect.phase,
       cfg: Object.fromEntries(TUNE_KEYS.map((k) => [k, CFG[k]])),
     };
     try {
@@ -1835,14 +2452,37 @@
       while (arr.length > CFG.deathLogMax) arr.shift();
       localStorage.setItem(DEATH_LOG_KEY, JSON.stringify(arr));
     } catch (_) {}
+    World.collect = collectReduce(World.collect, { type: 'death' }, Date.now());
     recordRoundEnd(entry);
     sealDeathTrace(reason);
     state.peakFood = 0;
     autoTuneFromDeaths();
   }
 
+  // A collected round ends the life too; it is a round in the session stats,
+  // not a death (the death log and auto-tune stay deaths only).
+  function logWin() {
+    const la = state.lastAlive || {};
+    const entry = {
+      at: new Date().toISOString(),
+      reason: 'WIN',
+      amount: World.collect.amount,
+      myFood: la.food ?? state.myFood,
+      peakFood: state.peakFood,
+      lifeSec: la.at && state.lifeStartAt ? +((la.at - state.lifeStartAt) / 1000).toFixed(1) : null,
+      kills: state.kills,
+      wasLeader: state.wasLeaderThisRound,
+      rttMs: state.rttMs,
+    };
+    recordRoundEnd(entry);
+    traceRing.length = 0;
+    state.peakFood = 0;
+    console.log('[ViperBot] collected', entry);
+  }
+
   function classifyDeath(reason) {
     const r = String(reason || '').toUpperCase();
+    if (r === 'WIN') return 'win';
     if (/BOUNDARY|BORDER|EDGE/.test(r)) return 'boundary';
     if (/KILLED|KILL/.test(r)) return 'player';
     if (/CONNECTION|UNREACHABLE|LOST/.test(r)) return 'net';
@@ -1944,15 +2584,27 @@
     return ws && typeof ws.url === 'string' ? ws.url : '';
   }
 
+  // Collect request through the client's own sender (what its COLLECT button
+  // calls). Only in a zero-stake demo arena: the stake gate is checked again
+  // here, and the arena's entry fee must have been reported as 0.
+  function requestCollect() {
+    if (stakeGate(IS_DEMO_SESSION, World.entryFee, gameSocketUrl())) return false;
+    if (World.entryFee !== 0) return false;
+    const m = window.wsManager;
+    if (!m || typeof m.sendCashout !== 'function') return false;
+    try { m.sendCashout(); return true; } catch (_) { return false; }
+  }
+
   function checkDeath() {
     const txt = (document.body && document.body.innerText || '').slice(0, 500);
     if (/OUT OF FREE TRIES|INSUFFICIENT BALANCE|TOURNAMENT ERROR|ACTIVE SESSION/i.test(txt)) {
       CFG.enabled = false; return;
     }
-    if (/YOU DIED|CONNECTION LOST|Game could not start|demo session has ended/i.test(txt)) {
+    const won = World.collect.phase === 'success';
+    if (won || /YOU DIED|CONNECTION LOST|Game could not start|demo session has ended/i.test(txt)) {
       if (!World.deathLatched) {
         World.deathLatched = true; // re-armed by onSpawnSession() on the next welcome
-        logDeath(txt);
+        if (won) logWin(); else logDeath(txt);
       }
       EntityList.clear(); FoodList.clear(); World.localId = null; World.spawnHeading = null;
       if (Date.now() - requeueAt > 2200) {
@@ -1990,12 +2642,15 @@
       World.desiredBoost = !!cmd.boost;
       World.desiredValid = true;
       World.spawnHeading = null;
+      // The client's own frames carry the command when they come often enough
+      // (one per rendered frame). Otherwise one goes out now through the
+      // client's sender, on its own sequence counter. The bot's own counter and
+      // JSON input are used only when the client is not sending at all.
       const clientDriving = World.sawGameInput && (Date.now() - World.lastGameInputAt < 500);
-      if (!clientDriving) {
+      if (Date.now() - World.lastWireInputAt >= CFG.inputIntervalMs) {
         const sent = sendClientInput(cmd.dx, cmd.dy, cmd.boost)
-                  || sendBinaryInput(cmd.dx, cmd.dy, cmd.boost)
-                  || sendJsonInput(cmd.dx, cmd.dy, cmd.boost);
-        if (!sent) steerPointer(cmd.dx, cmd.dy);
+                  || (!clientDriving && (sendBinaryInput(cmd.dx, cmd.dy, cmd.boost) || sendJsonInput(cmd.dx, cmd.dy, cmd.boost)));
+        if (!sent && !clientDriving) steerPointer(cmd.dx, cmd.dy);
       }
     } else {
       // No local snake yet: stop steering the client's frames with a stale
@@ -2025,8 +2680,12 @@
     pure: {
       applyBorderState, projectBorderHalf, edgeFraction, isFreeReplayLabel, applyWelcomeCfg,
       pointSegDist2, bodyPolyline, polylineLength, maxTurnRate, simulateHead, blindCommands, buildObstacle, scoreTrajectory,
+      pathReach, obstaclesInReach, nearestObstacles, rivalEta,
       startMargins, foodAlong, clusterFood, planCut, escapeContinues, spawnHeadingOf, chooseGoal, planMove, leaderboardRank, stakeGate,
       applyGoldenBall, parseLeaderboardTop, normAngle,
+      parseLegacyTails, applyTailsFrame, isRemovalSync, exactView, stallBorderExcess, recoveryGap, blindHeading,
+      newCollectState, collectReduce, shouldRequestCollect, collectPlanMode, collectStageLead, collectLeftSec, collectNeedsBoost,
+      nearestEdgePoint, collectEventOf,
     },
     plannerParams,
     on: () => { CFG.enabled = true; },
@@ -2061,6 +2720,10 @@
       return {
         startedAt: s.startedAt,
         rounds,
+        wins: s.byClass.win || 0,
+        pctWin: pct('win'),
+        collected: s.collected || 0,
+        collect: { ...World.collect },
         bestPeakFood: s.bestPeak || 0,
         avgPeakFood: avgPeak,
         pctBoundary: pct('boundary'),
@@ -2091,6 +2754,7 @@
           gameSnakes: window.gameSnakes ? window.gameSnakes.size : null,
           entitySource: 'none',
           nearestEnemies: [],
+          collect: collectStatus(Date.now()),
         };
       }
       for (const [id, s] of EntityList) {
@@ -2114,6 +2778,10 @@
           ? 'hijack' : (World.desiredValid ? 'direct' : 'idle'),
         localId: World.localId,
         myFood: me ? me.foodHeld : 0,
+        peakFood: state.peakFood,
+        // body length along the client's path (u), and seconds since this life's welcome
+        myLen: me ? Math.round(polylineLength(bodyPolyline(me))) : 0,
+        lifeSec: state.lifeStartAt ? +((Date.now() - state.lifeStartAt) / 1000).toFixed(1) : null,
         myPos: me ? [Math.round(me.x), Math.round(me.y)] : null,
         myAngle: me ? (me.angle * 180 / Math.PI).toFixed(1) : null,
         heading: ((state.heading * 180 / Math.PI) % 360).toFixed(1),
@@ -2121,6 +2789,7 @@
         goal: g ? { kind: g.kind, value: Math.round(g.value || 0), eta: Number.isFinite(g.eta) ? +g.eta.toFixed(2) : null } : null,
         safeT: +state.safeT.toFixed(2),
         risk: +state.risk.toFixed(3),
+        trap: state.trap,
         rttMs: state.rttMs,
         planMs: state.planMs,
         staleSec: +state.staleSec.toFixed(2),
@@ -2133,6 +2802,9 @@
         escaping: state.escaping,
         heldFrames: World.heldFrames,
         passedFrames: World.passedFrames,
+        exact: !!state.exact,
+        tracks: World.tracks.size,
+        collect: collectStatus(Date.now()),
         worldHalf: World.halfSize,
         arenaHalf: Math.round(half),
         border: World.border.active ? {
